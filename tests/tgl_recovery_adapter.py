@@ -33,6 +33,11 @@ struct XE{
 static uint32_t tglRecoveryCalls{},tglRecoveryReturns{};
 static uint64_t tglRecoveryRecords[16][16]{};
 static TGLRecovery::StampOps tglRecoveryStamp{};
+// Cross-engine release probe and its diagnostics (jkbuha 1ff94f4). Without
+// engine vtables the release finds no candidate, so these replays keep the
+// upstream single-pass contract; the release itself is checked in tgl_recovery_release.
+static uint64_t tglRecoveryAux[16][4]{};
+static TGLRecovery::Probe tglRecoveryProbe{};
 BODIES
 struct KernelPatcher {
  enum class Error{NoError};

@@ -7,7 +7,10 @@
 namespace {
 alignas(16) uint8_t channel[0x180],affected[0x180],ring[0x100],context[0xD0];
 alignas(16) uint8_t owner[0x1300],otherOwner[0x1300],scheduler[0x200],otherScheduler[0x200];
-alignas(16) uint8_t events[0x10],otherEvents[0x10],ringVT[0x200],schedulerVT[0x200],eventsVT[0x200];
+// Event machines span the completion fields read after a reset (stamp table
+// +0x28, count +0x30, last issued +0xFC+24*index). The table stays empty here,
+// so attributed-stamp completion has nothing to raise in this replay.
+alignas(16) uint8_t events[0x1000],otherEvents[0x1000],ringVT[0x200],schedulerVT[0x200],eventsVT[0x200];
 uint32_t tglRecoveryCalls {},tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {},ticks {};
 unsigned resets,resumes,stage;bool nativeOK,replaceScheduler,replaceOwner,timeout,expectStamp;
@@ -41,6 +44,11 @@ bool wait(void *r,uint32_t *value,uint32_t target,uint32_t us) {
     *value=timeout ? target-1 : target;return timeout;
 }
 const TGLRecovery::StampOps tglRecoveryStamp {submit,wait};
+// Cross-engine release probe (jkbuha 1ff94f4) with no engine identities: the
+// release finds no candidate, so this replay checks the upstream contract
+// unchanged. The release itself is covered by tgl_recovery_release.cpp.
+const TGLRecovery::Probe tglRecoveryProbe {};
+uint64_t tglRecoveryAux[16][4] {};
 void clock_get_uptime(uint64_t *value) {*value=++ticks;}
 }
 #define arrsize(a) (sizeof(a)/sizeof((a)[0]))
