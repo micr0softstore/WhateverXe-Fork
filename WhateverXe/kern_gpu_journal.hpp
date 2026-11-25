@@ -23,6 +23,8 @@ enum Type : uint8_t {
 	ResetEnd=3,   // v0 HEAD, v1 TAIL, v2 EXECLIST_STATUS lo, v3 RING_MODE, v4 HWS_PGA, v5 forced<<31|target low 31 bits
 	Recovery=4    // v0 resetOK|blitStamp<<1|forced<<3|index<<8, v1 failures before<<16|after, v2 duration us,
 	              // v3 release busy|semaphore<<8|stalled<<16|resets<<24, v4 RC_STATE, v5 MHz|gtWakeCount<<16
+	,AccelStall=5 // accelerator startup stage still running after the stall timeout:
+	              // v0 stage, v1 seconds since boot, v2/v3 detail low/high
 };
 struct Event {
 	uint32_t seconds;
