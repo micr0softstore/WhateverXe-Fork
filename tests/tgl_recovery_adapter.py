@@ -38,6 +38,7 @@ static TGLRecovery::StampOps tglRecoveryStamp{};
 // upstream single-pass contract; the release itself is checked in tgl_recovery_release.
 static uint64_t tglRecoveryAux[16][4]{};
 static TGLRecovery::Probe tglRecoveryProbe{};
+static void wexGPUJournalRecovery(uint32_t,const TGLRecovery::Result &,uint64_t,uint64_t) {} // os_log journal: kernel-only
 BODIES
 struct KernelPatcher {
  enum class Error{NoError};

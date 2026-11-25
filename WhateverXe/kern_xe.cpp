@@ -87,6 +87,7 @@
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_noccs.hpp"
+#include <os/log.h>
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -313,6 +314,15 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 
+// GPU hang journal. A hang that ends in a forced power-off loses the Lilu log
+// (first boot window only) and every registry readout, and IOLog lines do not
+// reach the persistent unified log on Tahoe. Apple's gpuRestart report already
+// keeps the hung engine's own registers. These os_log lines keep WEX's side:
+// which recovery features were active, what each reset and recovery did, and the
+// engine/GT state right after it. Only hang events log. Filter with:
+//   log show --last 1d --predicate 'eventMessage CONTAINS "WEX-GPU"'
+static void wexGPUJournalRecovery(uint32_t call,const TGLRecovery::Result &result,uint64_t before,uint64_t after);
+static void wexGPUJournalBoot(bool recoveryInstalled);
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 TGLRecovery::Probe tglRecoveryProbe {{},
@@ -377,6 +387,7 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&x[3],1,__ATOMIC_RELEASE);
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
+	wexGPUJournalRecovery(n+1,result,before,after);
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
 }
 
@@ -12972,6 +12983,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				if (recoveryOK) if (auto aux=OSSerializer::forTarget(nullptr,tglRecoveryAuxSerialize)) {
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryAuxLive",aux);aux->release();
 				}
+				wexGPUJournalBoot(recoveryOK);
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
@@ -16333,6 +16345,73 @@ void tglSkipGuiltyQueue(void *streamer,unsigned engine) {
  }
 }
 
+// GPU hang journal (see wexGPUJournalRecovery's declaration). Registers are read
+// after the reset under the engine's own forcewake, never written.
+// GT state: RC_STATE A094, RPSTAT1 1381B4 (CAGF bits 19:11, 50/3 MHz units),
+// FORCEWAKE_ACK_GT 130044; the donor's counted GT wake is IntelAccelerator+0x1298.
+namespace {
+uint32_t wexGPUJournalEvents {};
+bool wexGPUJournalFeaturesLogged {};
+void wexGPUJournalFeatures(bool boot=false) {
+	if (!boot && __atomic_exchange_n(&wexGPUJournalFeaturesLogged,true,__ATOMIC_RELAXED)) return;
+	os_log_error(OS_LOG_DEFAULT,"WEX-GPU features %s recovery=%d release=%d errorReport=%d domainReinit=%d hangWake=%u/%u",
+		boot ? "boot" : "hang",tglRecoveryStamp.submit!=nullptr,tglRecoveryProbe.engines[0].vtable!=0 && tglRecoveryProbe.engines[1].vtable!=0,
+		tglFenceGuilty!=0,tglInitModeRegisters!=0 && tglInitHWSRegisters!=0,
+		__atomic_load_n(&tglHangWakeCounts[0],__ATOMIC_RELAXED),__atomic_load_n(&tglHangWakeCounts[1],__ATOMIC_RELAXED));
+}
+}
+// One line at accelerator start, after the recovery hooks: proves the journal
+// reaches the persistent log and records which recovery features this boot has.
+static __attribute__((noinline)) void wexGPUJournalBoot(bool recoveryInstalled) {
+	if (recoveryInstalled) wexGPUJournalFeatures(true);
+	else os_log_error(OS_LOG_DEFAULT,"WEX-GPU features boot recovery=0 (single-pass recovery not installed)");
+}
+// stage 0: entry (after GDRST and the donor's restore, before resubmission);
+// stage 1: after the native reset, WEX restores and killed-work completion.
+static __attribute__((noinline)) void wexGPUJournalReset(void *streamer,unsigned stage,bool sibling,
+	int32_t killedStamp,uint32_t wiped,bool forced,uint32_t stampBefore,uint32_t stampTarget) {
+	wexGPUJournalFeatures();
+	const auto seq=__atomic_add_fetch(&wexGPUJournalEvents,1,__ATOMIC_RELAXED);
+	TGLCSBIO io(streamer,0);io.acquire();
+	const uint32_t base=tglEngineBase(io);
+	auto rd=[&](uint32_t reg)->uint32_t {return base ? *reinterpret_cast<volatile uint32_t *>(io.bar+base+reg) : UINT32_MAX;};
+	const auto st=io.streamer;
+	const uint32_t port=*reinterpret_cast<uint32_t *>(st+0x50);
+	unsigned inflight=0;for (unsigned k=0;k<2;++k) inflight|=(*reinterpret_cast<void **>(st+0x30+16*k)!=nullptr)<<k;
+	os_log_error(OS_LOG_DEFAULT,"WEX-GPU reset#%u %s engine=%u base=0x%x sibling=%d killedStamp=%d wiped=0x%x "
+		"head=0x%x tail=0x%x acthd=0x%x ipehr=0x%x execlist=0x%x/0x%x mode=0x%x hws=0x%x/0x%x port=%u inflight=0x%x "
+		"stampForced=%d stamp=0x%x->0x%x",
+		seq,stage ? "end" : "begin",io.engine,base,sibling,killedStamp,wiped,
+		rd(0x34),rd(0x30),rd(0x74),rd(0x68),rd(0x234),rd(0x238),rd(0x29C),rd(0x80),
+		io.engine<arrsize(tglHWSPGA) ? tglHWSPGA[io.engine] : 0,port,inflight,forced,stampBefore,stampTarget);
+}
+static void wexGPUJournalRecovery(uint32_t call,const TGLRecovery::Result &result,uint64_t before,uint64_t after) {
+	wexGPUJournalFeatures();
+	const auto seq=__atomic_add_fetch(&wexGPUJournalEvents,1,__ATOMIC_RELAXED);
+	uint64_t ns=0;absolutetime_to_nanoseconds(after-before,&ns);
+	// GT power state through the attributed ring's MMIO mapping (read only).
+	uint32_t rc6=UINT32_MAX,rpstat=UINT32_MAX,ackGT=UINT32_MAX;int32_t wakeCount=INT32_MIN;
+	auto ring=reinterpret_cast<uint8_t *>(result.ring);
+	auto mmio=ring ? *reinterpret_cast<volatile uint8_t **>(ring+0x50) : nullptr;
+	if (mmio) {
+		rc6=*reinterpret_cast<volatile uint32_t *>(mmio+0xA094);
+		rpstat=*reinterpret_cast<volatile uint32_t *>(mmio+0x1381B4);
+		ackGT=*reinterpret_cast<volatile uint32_t *>(mmio+0x130044);
+	}
+	auto context=reinterpret_cast<uint8_t *>(result.context);
+	auto channel=context ? *reinterpret_cast<uint8_t **>(context+0xB8) : nullptr;
+	auto owner=channel ? *reinterpret_cast<uint8_t **>(channel+0x18) : nullptr;
+	if (owner) wakeCount=*reinterpret_cast<volatile int32_t *>(owner+0x1298);
+	const auto &r=result.release;const auto &c=result.completion;
+	os_log_error(OS_LOG_DEFAULT,"WEX-GPU recovery#%u call=%u engine=%u resetOK=%d index=%u failures=%u->%u durationUs=%llu "
+		"blitStamp=%u target=0x%x observed=0x%x release=busy:%u sem:%u stalled:%u resets:%u ok:%u ipehr=0x%x->0x%x "
+		"completion=%d 0x%x->0x%x rcState=0x%x rpstat1=0x%x curMHz=%u fwAckGT=0x%x gtWakeCount=%d hangWake=%u/%u",
+		seq,call,result.engine,result.resetOK,result.index,result.failuresBefore,result.failuresAfter,ns/1000,
+		static_cast<unsigned>(result.stamp),result.targetStamp,result.observedStamp,
+		r.busy,r.semaphore,r.stalled,r.resets,r.resetOK,r.ipehr,r.ipehrAfter,
+		c.forced,c.before,c.target,rc6,rpstat,rpstat==UINT32_MAX ? 0U : ((rpstat>>11)&0x1FF)*50/3,ackGT,wakeCount,
+		__atomic_load_n(&tglHangWakeCounts[0],__ATOMIC_RELAXED),__atomic_load_n(&tglHangWakeCounts[1],__ATOMIC_RELAXED));
+}
 void XE::wrapTGLCSBReset(void *streamer) {
  tglCSBSnapshot(streamer,0);
  // Runs after GDRST and the donor's register restore, before CSB reset and
@@ -16380,15 +16459,19 @@ void XE::wrapTGLCSBReset(void *streamer) {
   auto channel=context ? *reinterpret_cast<uint8_t **>(context+0xB8) : nullptr;
   if (channel) {killedStamp=*reinterpret_cast<int32_t *>(channel+0x20);killedChannel=channel;}
  }
+ uint32_t wipedMask=0;for (unsigned i=0;i<arrsize(tglCSBEngines);++i) if (wiped[i]) wipedMask|=1U<<i;
+ wexGPUJournalReset(streamer,0,tglSiblingReinit,killedStamp,wipedMask,false,0,0);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
  // Its outstanding events can no longer complete on the GPU: complete them to the
  // last issued value (event machine = accelerator+0x380), as for the attributed
  // channel in TGLRecovery::resetAndResume. Never beyond the last issued value.
+ TGLRecovery::Completion completion {};
  if (killedStamp>=0 && owner) {
   tglFailChannel(owner,killedChannel,self); // error first: it marks only fences not yet complete
-  const auto c=TGLRecovery::completeStamp(*reinterpret_cast<void **>(owner+0x380),static_cast<uint32_t>(killedStamp));
-  if (c.forced && self<arrsize(tglStampCompletions)) ++tglStampCompletions[self];
+  completion=TGLRecovery::completeStamp(*reinterpret_cast<void **>(owner+0x380),static_cast<uint32_t>(killedStamp));
+  if (completion.forced && self<arrsize(tglStampCompletions)) ++tglStampCompletions[self];
  }
+ wexGPUJournalReset(streamer,1,tglSiblingReinit,killedStamp,wipedMask,completion.forced,completion.before,completion.target);
  tglCSBSnapshot(streamer,1);
  // Same reset processing for each wiped sibling (it resubmits its own in-flight
  // element, if any). Its HWS_PGA is now restored, so it cannot recurse back.

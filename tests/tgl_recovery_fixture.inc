@@ -49,6 +49,7 @@ const TGLRecovery::StampOps tglRecoveryStamp {submit,wait};
 // unchanged. The release itself is covered by tgl_recovery_release.cpp.
 const TGLRecovery::Probe tglRecoveryProbe {};
 uint64_t tglRecoveryAux[16][4] {};
+static void wexGPUJournalRecovery(uint32_t,const TGLRecovery::Result &,uint64_t,uint64_t) {} // os_log journal: kernel-only
 void clock_get_uptime(uint64_t *value) {*value=++ticks;}
 }
 #define arrsize(a) (sizeof(a)/sizeof((a)[0]))
