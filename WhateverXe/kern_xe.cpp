@@ -19859,11 +19859,13 @@ void XE::tglObserveConfig(void *controller, void *request, void *output, bool te
 // policy re-commits resources with the panel included. Do the same once the
 // desktop is up: replay the lid-open connection probe on framebuffer 0 until it
 // owns a display path.
-// Opt-out: -wex-no-panel-reprobe. WEXPanelReprobe: {probes, path count after last}.
+// Opt-out: -wex-no-panel-reprobe. WEXPanelReprobe: {probes, path count after last,
+// then per attempt the probed donor fields before/after and the result}.
 namespace {
 constexpr uint32_t panelReprobeDelays[] {30,60,120}; // seconds after the failure
 thread_call_t panelReprobeCall {};
 IOService *panelReprobeFB {};
+uint32_t panelReprobeState[3][7] {};
 uint32_t panelReprobeAttempt {};
 void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	auto fb=panelReprobeFB;
@@ -19881,15 +19883,30 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 		// framebuffer's work loop, as IOGraphics does.
 		auto framebuffer=static_cast<IOFramebuffer *>(fb->metaCast("IOFramebuffer"));
 		auto loop=framebuffer ? framebuffer->getWorkLoop() : nullptr;
+		// panelReprobeState: per attempt, the donor fields connectionProbe tests
+		// (fb 1E0/1E1/1E2, controller D5C/E54/E55/E56) before and after, and the result.
 		if (loop) loop->runAction([](OSObject *target,void *,void *,void *,void *)->IOReturn {
-			auto controller=*reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(target)+0x1D0);
-			if (!controller || !controller[0xE56]) return kIOReturnUnsupported;
-			controller[0xE54]=1;
-			return static_cast<IOFramebuffer *>(target)->setAttributeForConnection(0,kConnectionProbe,0);
+			auto bytes=reinterpret_cast<uint8_t *>(target);
+			auto controller=*reinterpret_cast<uint8_t **>(bytes+0x1D0);
+			auto snap=[&](uint32_t *out) {
+				out[0]=bytes[0x1E0]|(bytes[0x1E1]<<8)|(bytes[0x1E2]<<16);
+				out[1]=controller ? (controller[0xE54]|(controller[0xE55]<<8)|(controller[0xE56]<<16)) : UINT32_MAX;
+				out[2]=controller ? *reinterpret_cast<uint32_t *>(controller+0xD5C) : UINT32_MAX;
+			};
+			auto record=panelReprobeState[panelReprobeAttempt<3 ? panelReprobeAttempt : 2];
+			snap(record);
+			IOReturn result=kIOReturnUnsupported;
+			if (controller && controller[0xE56]) {
+				controller[0xE54]=1;
+				result=static_cast<IOFramebuffer *>(target)->setAttributeForConnection(0,kConnectionProbe,0);
+			}
+			snap(record+3);record[6]=static_cast<uint32_t>(result);
+			return result;
 		},framebuffer);
 		++panelReprobeAttempt;
 	}
-	uint32_t record[2] {panelReprobeAttempt,paths};
+	uint32_t record[2+sizeof(panelReprobeState)/4] {panelReprobeAttempt,paths};
+	memcpy(record+2,panelReprobeState,sizeof(panelReprobeState));
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReprobe",record,sizeof(record));
 	if (!paths && panelReprobeAttempt<arrsize(panelReprobeDelays)) {
 		uint64_t deadline=0;
