@@ -4,6 +4,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
+#include <IOKit/graphics/IOFramebuffer.h>
 //
 //  kern_xe.cpp
 //  WhateverGreen
@@ -19856,7 +19857,8 @@ void XE::tglObserveConfig(void *controller, void *request, void *output, bool te
 // no path and is never treated as connected; an HDMI hot-plug does not retry it.
 // A lid close/open does: the built-in connection is re-probed and the display
 // policy re-commits resources with the panel included. Do the same once the
-// desktop is up: re-probe framebuffer 0 until it owns a display path.
+// desktop is up: send framebuffer 0 the connection probe a lid change sends,
+// until it owns a display path.
 // Opt-out: -wex-no-panel-reprobe. WEXPanelReprobe: {probes, path count after last}.
 namespace {
 constexpr uint32_t panelReprobeDelays[] {30,60,120}; // seconds after the failure
@@ -19868,7 +19870,16 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	if (!fb) return;
 	const auto paths=*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x49E8);
 	if (!paths) {
-		fb->requestProbe(kIOFBUserRequestProbe); // IOService virtual: stable kernel ABI slot
+		// The lid path: IOGraphics sends kConnectionProbe ('prob') to the built-in
+		// framebuffer; the donor's setAttributeForConnection runs connectionProbe,
+		// which allocates the built-in display (getBuiltInPort,
+		// allocateBootDisplayResources). Run it in the framebuffer's work loop,
+		// as IOGraphics does.
+		auto framebuffer=static_cast<IOFramebuffer *>(fb->metaCast("IOFramebuffer"));
+		auto loop=framebuffer ? framebuffer->getWorkLoop() : nullptr;
+		if (loop) loop->runAction([](OSObject *target,void *,void *,void *,void *)->IOReturn {
+			return static_cast<IOFramebuffer *>(target)->setAttributeForConnection(0,kConnectionProbe,0);
+		},framebuffer);
 		++panelReprobeAttempt;
 	}
 	uint32_t record[2] {panelReprobeAttempt,paths};
@@ -19880,6 +19891,15 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 		return;
 	}
 	panelReprobeFB=nullptr;fb->release();
+}
+// VoodooI2CHID (2.9.1) reads IOFBTransform from the built-in framebuffer on every
+// touch report without a null check and panics while the property is missing
+// (early boot, or a panel that got no path). IOFramebuffer replaces this default
+// (0, unrotated) once the display is set up; an existing value is never changed.
+void panelDefaultTransform(void *object) {
+	if (!object || *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(object)+0x1DC)!=0) return;
+	auto service=static_cast<IOService *>(object);
+	if (!service->getProperty("IOFBTransform")) service->setProperty("IOFBTransform",0ULL,64);
 }
 void panelReprobeSchedule(void *object,uint32_t ddi,bool allocated) {
 	if (allocated || ddi!=0 || !object || panelReprobeFB || panelReprobeAttempt) return;
@@ -19903,6 +19923,7 @@ bool XE::wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t str
  FramebufferDonor::Call admission(callbackXE->framebufferProtocolCalls);
  if(!admission){return false;}
 	SYSLOG("igfx", "TGL330 resources enter ddi=%u stream=%u", portIndex, stream);
+	panelDefaultTransform(fb);
 	auto caller = __builtin_return_address(0);
 	tglObserveResource(fb, nullptr, 9, false, 0, portIndex, stream, caller);
 	auto s = callbackXE;

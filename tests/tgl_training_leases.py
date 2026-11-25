@@ -18,9 +18,9 @@ header = (repo / "WhateverXe/kern_xe.hpp").read_text()
 fields = header[header.index("\tstruct TGLTrainingLease {"):header.index("\tmach_vm_address_t orgTGLGetOSInformation")]
 body = source[source.index("XE::TGLTrainingLease *XE::tglTrainingLeaseForDDI"):source.index("void XE::tglObserveActivation(")]
 adoption = source[source.index("bool XE::wrapTGLAllocatePathResources"):source.index("void *XE::wrapTGLAddPath")]
-# Panel re-probe after a failed panel allocation: a kernel thread call, outside
-# this lease/adoption contract.
-adoption = "static void panelReprobeSchedule(void*,uint32_t,bool){}\n" + adoption
+# Panel re-probe after a failed panel allocation and the built-in framebuffer
+# rotation default: kernel IOKit work outside this lease/adoption contract.
+adoption = "static void panelReprobeSchedule(void*,uint32_t,bool){}\nstatic void panelDefaultTransform(void*){}\n" + adoption
 code = (repo / "tests/tgl_training_leases_fixture.cpp").read_text()
 wiring = header[header.index("\tbool tglAUXParentReady"):header.index("\tstatic void wrapTGLEnableAUXPower")]
 code = code.replace("// TC_WIRING_FIELDS", wiring)
