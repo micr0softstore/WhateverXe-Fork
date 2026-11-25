@@ -19848,6 +19848,56 @@ void XE::tglObserveConfig(void *controller, void *request, void *output, bool te
 	}
 }
 
+// Built-in panel after a firmware boot on an external display (ThinkPad X1 Yoga
+// Gen 7 booted with HDMI connected). The firmware lights only HDMI, on pipe A, and
+// the donor makes it the boot display on boot pipe 0 (controller+0xD58). The
+// donor's allocateDisplayPathResources then requests pipe 0 for framebuffer 0 on a
+// controller with +0xE55 set and allocatePath(0) has no fallback, so the panel gets
+// no path and is never treated as connected; an HDMI hot-plug does not retry it.
+// A lid close/open does: the built-in connection is re-probed and the display
+// policy re-commits resources with the panel included. Do the same once the
+// desktop is up: re-probe framebuffer 0 until it owns a display path.
+// Opt-out: -wex-no-panel-reprobe. WEXPanelReprobe: {probes, path count after last}.
+namespace {
+constexpr uint32_t panelReprobeDelays[] {30,60,120}; // seconds after the failure
+thread_call_t panelReprobeCall {};
+IOService *panelReprobeFB {};
+uint32_t panelReprobeAttempt {};
+void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
+	auto fb=panelReprobeFB;
+	if (!fb) return;
+	const auto paths=*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x49E8);
+	if (!paths) {
+		fb->requestProbe(kIOFBUserRequestProbe); // IOService virtual: stable kernel ABI slot
+		++panelReprobeAttempt;
+	}
+	uint32_t record[2] {panelReprobeAttempt,paths};
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReprobe",record,sizeof(record));
+	if (!paths && panelReprobeAttempt<arrsize(panelReprobeDelays)) {
+		uint64_t deadline=0;
+		clock_interval_to_deadline(panelReprobeDelays[panelReprobeAttempt]-panelReprobeDelays[panelReprobeAttempt-1],NSEC_PER_SEC,&deadline);
+		thread_call_enter_delayed(panelReprobeCall,deadline);
+		return;
+	}
+	panelReprobeFB=nullptr;fb->release();
+}
+void panelReprobeSchedule(void *object,uint32_t ddi,bool allocated) {
+	if (allocated || ddi!=0 || !object || panelReprobeFB || panelReprobeAttempt) return;
+	auto fb=static_cast<uint8_t *>(object);
+	auto controller=*reinterpret_cast<uint8_t **>(fb+0x1D0);
+	// Exactly the conflict: framebuffer 0, not the boot display, fixed-panel
+	// controller, and the firmware boot display holding pipe 0.
+	if (*reinterpret_cast<uint32_t *>(fb+0x1DC)!=0 || fb[0x44DE] || !controller || !controller[0xE55] ||
+	    *reinterpret_cast<uint32_t *>(controller+0xD58)!=0 || checkKernelArgument("-wex-no-panel-reprobe")) return;
+	if (!panelReprobeCall) panelReprobeCall=thread_call_allocate(panelReprobeFired,nullptr);
+	if (!panelReprobeCall) return;
+	auto service=static_cast<IOService *>(object);
+	service->retain();panelReprobeFB=service;
+	uint64_t deadline=0;clock_interval_to_deadline(panelReprobeDelays[0],NSEC_PER_SEC,&deadline);
+	thread_call_enter_delayed(panelReprobeCall,deadline);
+}
+}
+
 bool XE::wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t stream) {
  if(!display13RetirementHealthy())return false;
  FramebufferDonor::Call admission(callbackXE->framebufferProtocolCalls);
@@ -19883,6 +19933,7 @@ bool XE::wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t str
 	SYSLOG("igfx", "TGL330 resources native-enter ddi=%u adopt=%u", portIndex, adopting);
 	const auto r = FunctionCast(wrapTGLAllocatePathResources, callbackXE->orgTGLAllocatePathResources)(fb, portIndex, stream);
 	SYSLOG("igfx", "TGL330 resources native-return ddi=%u result=%u", portIndex, r);
+	panelReprobeSchedule(fb, portIndex, r);
 	if (adopting) {
 		tglObserveTrainingLease(*selected, 7, r ? 0 : 2);
 		if (selected->adopted) {
