@@ -87,6 +87,7 @@
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_noccs.hpp"
+#include "kern_display13_panel_pipe.hpp"
 #include <os/log.h>
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -19877,6 +19878,20 @@ bool XE::wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t str
 
 void *XE::wrapTGLAddPath(void *fb, uint32_t pipe) {
 	auto caller = __builtin_return_address(0);
+	// -wex-panel-anypipe: see kern_display13_panel_pipe.hpp. WEXPanelAnyPipe:
+	// {FB0 pipe-0 requests rewritten to any pipe, of those that got a path,
+	//  pipe of the last result + 1 (0: no path)}.
+	static int anyPipe=-1;
+	if (anyPipe<0) anyPipe=checkKernelArgument("-wex-panel-anypipe");
+	bool rewritten=false;
+	if (anyPipe && fb) {
+		auto bytes=static_cast<uint8_t *>(fb);
+		auto controller=*reinterpret_cast<uint8_t **>(bytes+0x1D0);
+		const Display13PanelPipe::Request request {pipe,*reinterpret_cast<uint32_t *>(bytes+0x1DC),bytes[0x44DE]!=0,bytes[0x1E9]!=0,
+			controller && controller[0xE55]!=0,controller ? *reinterpret_cast<uint32_t *>(controller+0xD58) : Display13PanelPipe::AnyPipe};
+		const auto selected=Display13PanelPipe::select(request);
+		if (selected!=pipe) {pipe=selected;rewritten=true;}
+	}
 	tglObserveResource(fb, nullptr, 10, false, 0, pipe, 0, caller);
 	// Covers joined allocation too; the only native callers of pool allocation
 	// in this donor are addDisplayPath. Recursive acquisition by the two ordinary
@@ -19885,6 +19900,12 @@ void *XE::wrapTGLAddPath(void *fb, uint32_t pipe) {
 	auto path = FunctionCast(wrapTGLAddPath, callbackXE->orgTGLAddPath)(fb, pipe);
 	if (callbackXE->tglPathPoolLock) IORecursiveLockUnlock(callbackXE->tglPathPoolLock);
 	tglObserveResource(fb, path, 10, true, path ? 0 : 1, pipe, 0, caller);
+	if (rewritten) {
+		static uint32_t record[3] {};
+		record[0]++;record[1]+=path!=nullptr;
+		record[2]=path ? *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(path)+0x3640)+1 : 0;
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelAnyPipe",record,sizeof(record));
+	}
 	return path;
 }
 
