@@ -124,6 +124,7 @@
   "-wex-no-host-rps": [
     "-tglnohostrps"
   ],
+  "-wex-noccs": [],
   "-wex-tgl-no-hangwake": [],
   "-wex-tgl-hold-render-wake": [
     "-tglholdrenderwake"

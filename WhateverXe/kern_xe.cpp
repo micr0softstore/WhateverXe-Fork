@@ -86,6 +86,7 @@
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_reset_poll.hpp"
+#include "kern_tgl_noccs.hpp"
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -11929,7 +11930,25 @@ static void tglInstallHangWakeBalance(KernelPatcher &patcher,size_t index,mach_v
   root->setProperty("TGLHangWakeBalanceLive",live);live->release();
  }
 }
+// -wex-noccs: see kern_tgl_noccs.hpp. Applied before the donor accelerator
+// starts, so populateAccelConfig reads its code default. Kept out of
+// processTGLAccelerator's frame (boot stack budget). WhateverXeNoCCS:
+// {occurrences, patched}.
+static __attribute__((noinline)) void tglInstallNoCCS(KernelPatcher &patcher,KernelPatcher::KextInfo *graphics,mach_vm_address_t address,size_t size) {
+	if (!graphics || !checkKernelArgument("-wex-noccs")) return;
+	uint32_t rec[2] {};
+	auto site=const_cast<uint8_t *>(TGLNoCCS::uniqueKey(reinterpret_cast<const uint8_t *>(address),size,rec[0]));
+	if (site) {
+		KernelPatcher::LookupPatch patch {graphics,TGLNoCCS::key,TGLNoCCS::renamed,sizeof(TGLNoCCS::key),1};
+		patcher.applyLookupPatch(&patch,site,sizeof(TGLNoCCS::key)+1); // Lilu needs the window one byte larger
+		rec[1]=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,TGLNoCCS::renamed,sizeof(TGLNoCCS::renamed));
+	}
+	patcher.clearError();
+	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoCCS",rec,sizeof(rec));
+}
+
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ tglInstallNoCCS(patcher,currentGraphics,address,size);
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // Framebuffer-only mode must never enter the donor accelerator probe.
  // The bring-up payload omits this bundle; also reject it if already present.
