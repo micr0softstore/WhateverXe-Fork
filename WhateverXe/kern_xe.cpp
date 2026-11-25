@@ -318,7 +318,6 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 // GPU hang journal (kern_gpu_journal.hpp): hang events kept in memory and copied
 // to NVRAM so a hang that ends in a forced power-off can be read on the next boot.
 static void wexGPUJournalRecovery(uint32_t call,const TGLRecovery::Result &result,uint64_t before,uint64_t after);
-static void wexGPUJournalStage(uint32_t stage,bool done,uint64_t detail);
 static void wexGPUJournalBoot(bool recoveryInstalled);
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
@@ -15543,7 +15542,6 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	}
 	SYSLOG("igfx", "TGL accel stage=%u done=%u result=%llx detail=%llx", stage, done, result, detail);
-	wexGPUJournalStage(stage, done, detail);
 	if (callbackXE->adlnDetected)
 		IOLog("AlderLakeN native stage=%u done=%u result=%llx detail=%llx\n",stage,done,result,detail);
 }
@@ -16410,42 +16408,10 @@ void wexGPUJournalFeatures() {
 	wexGPUJournalAppend(e);
 }
 }
-// Accelerator startup stall recorder. Each observed stage arms a one-shot timer
-// and its completion cancels it. A stage still running after the timeout is
-// recorded and copied to NVRAM at once, so a boot that never reaches the desktop
-// (console frozen, no unified log on disk) still leaves where it stopped.
-namespace {
-constexpr uint32_t wexStallSeconds=15;
-thread_call_t wexStallCall {};
-uint32_t wexStallStage {},wexStallGeneration {};uint64_t wexStallDetail {};
-void wexStallFired(thread_call_param_t generation,thread_call_param_t) {
-	if (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(generation))!=__atomic_load_n(&wexStallGeneration,__ATOMIC_ACQUIRE)) return;
-	uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
-	GPUJournal::Event e {};e.type=GPUJournal::AccelStall;
-	e.v[0]=__atomic_load_n(&wexStallStage,__ATOMIC_RELAXED);e.v[1]=static_cast<uint32_t>(ns/1000000000ULL);
-	e.v[2]=static_cast<uint32_t>(wexStallDetail);e.v[3]=static_cast<uint32_t>(wexStallDetail>>32);
-	if (!wexGPUJournalLock) return;
-	e.seconds=wexGPUJournalSeconds();
-	IOSimpleLockLock(wexGPUJournalLock);wexGPUJournal.append(e);IOSimpleLockUnlock(wexGPUJournalLock);
-	wexGPUJournalFlush(nullptr,nullptr); // this thread call is already outside the stalled path
-}
-}
-static void wexGPUJournalStage(uint32_t stage,bool done,uint64_t detail) {
-	if (!wexStallCall) return;
-	if (done) {
-		if (stage==__atomic_load_n(&wexStallStage,__ATOMIC_RELAXED)) {__atomic_add_fetch(&wexStallGeneration,1,__ATOMIC_RELEASE);thread_call_cancel(wexStallCall);}
-		return;
-	}
-	__atomic_store_n(&wexStallStage,stage,__ATOMIC_RELAXED);wexStallDetail=detail;
-	const auto generation=__atomic_add_fetch(&wexStallGeneration,1,__ATOMIC_RELEASE);
-	uint64_t deadline=0;clock_interval_to_deadline(wexStallSeconds,NSEC_PER_SEC,&deadline);
-	thread_call_enter1_delayed(wexStallCall,reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(generation)),deadline);
-}
 // At accelerator start: allocate the journal (no NVRAM access) and publish it.
 static __attribute__((noinline)) void wexGPUJournalBoot(bool) {
 	if (!wexGPUJournalLock) wexGPUJournalLock=IOSimpleLockAlloc();
 	if (!wexGPUJournalCall) wexGPUJournalCall=thread_call_allocate(wexGPUJournalFlush,nullptr);
-	if (!wexStallCall) wexStallCall=thread_call_allocate(wexStallFired,nullptr);
 	if (auto live=OSSerializer::forTarget(nullptr,wexGPUJournalSerialize)) {
 		IORegistryEntry::getRegistryRoot()->setProperty("WEXGPUJournalLive",live);live->release();
 	}

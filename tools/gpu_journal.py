@@ -17,7 +17,7 @@ GUID = '4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102'
 MAGIC = 0x4A475857
 HEADER = struct.Struct('<IBBHII')
 EVENT = struct.Struct('<IBBH6I')
-TYPES = {1: 'features', 2: 'reset-begin', 3: 'reset-end', 4: 'recovery', 5: 'accel-stall'}
+TYPES = {1: 'features', 2: 'reset-begin', 3: 'reset-end', 4: 'recovery'}
 # Engine MMIO bases (Gen12): identify the engine of a reset-begin event.
 BASES = {0x2000: 'RCS', 0x22000: 'BCS', 0x1A000: 'CCS', 0x1C0000: 'VCS0', 0x1D0000: 'VCS2', 0x1C8000: 'VECS0'}
 
@@ -50,8 +50,6 @@ def describe(kind, v):
                 f"failures={v[1] >> 16}->{v[1] & 0xFFFF} duration={v[2]}us "
                 f"release busy={v[3] & 0xFF} semaphore={(v[3] >> 8) & 0xFF} stalled={(v[3] >> 16) & 0xFF} "
                 f"resets={v[3] >> 24} RC_STATE=0x{v[4]:08x} GT={v[5] & 0xFFFF}MHz gtWakeCount={wake}")
-    if kind == 5:
-        return f"accelerator startup stage {v[0]} still running {v[1]}s after boot (detail 0x{v[3]:x}{v[2]:08x})"
     return ' '.join(f'0x{x:x}' for x in v)
 
 
