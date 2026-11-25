@@ -88,7 +88,8 @@
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_noccs.hpp"
 #include "kern_display13_panel_pipe.hpp"
-#include <os/log.h>
+#include "kern_gpu_journal.hpp"
+#include <Headers/kern_nvram.hpp>
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -315,13 +316,8 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
 
-// GPU hang journal. A hang that ends in a forced power-off loses the Lilu log
-// (first boot window only) and every registry readout, and IOLog lines do not
-// reach the persistent unified log on Tahoe. Apple's gpuRestart report already
-// keeps the hung engine's own registers. These os_log lines keep WEX's side:
-// which recovery features were active, what each reset and recovery did, and the
-// engine/GT state right after it. Only hang events log. Filter with:
-//   log show --last 1d --predicate 'eventMessage CONTAINS "WEX-GPU"'
+// GPU hang journal (kern_gpu_journal.hpp): hang events kept in memory and copied
+// to NVRAM so a hang that ends in a forced power-off can be read on the next boot.
 static void wexGPUJournalRecovery(uint32_t call,const TGLRecovery::Result &result,uint64_t before,uint64_t after);
 static void wexGPUJournalBoot(bool recoveryInstalled);
 namespace {
@@ -16346,72 +16342,126 @@ void tglSkipGuiltyQueue(void *streamer,unsigned engine) {
  }
 }
 
-// GPU hang journal (see wexGPUJournalRecovery's declaration). Registers are read
-// after the reset under the engine's own forcewake, never written.
-// GT state: RC_STATE A094, RPSTAT1 1381B4 (CAGF bits 19:11, 50/3 MHz units),
-// FORCEWAKE_ACK_GT 130044; the donor's counted GT wake is IntelAccelerator+0x1298.
+// GPU hang journal (kern_gpu_journal.hpp). Registers are read after the reset under
+// the engine's own forcewake, never written. GT state: RC_STATE A094, RPSTAT1 1381B4
+// (CAGF bits 19:11, 50/3 MHz units); the donor's counted GT wake is
+// IntelAccelerator+0x1298. Events go to an in-memory ring (WEXGPUJournalLive);
+// a thread call copies it to NVRAM 4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:wex-gpu-journal
+// outside the GPU reset/recovery locks. The first copy of a boot keeps the previous
+// boot's journal as wex-gpu-journal-prev. Read with tools/gpu_journal.py.
 namespace {
-uint32_t wexGPUJournalEvents {};
-bool wexGPUJournalFeaturesLogged {};
-void wexGPUJournalFeatures(bool boot=false) {
-	if (!boot && __atomic_exchange_n(&wexGPUJournalFeaturesLogged,true,__ATOMIC_RELAXED)) return;
-	os_log_error(OS_LOG_DEFAULT,"WEX-GPU features %s recovery=%d release=%d errorReport=%d domainReinit=%d hangWake=%u/%u",
-		boot ? "boot" : "hang",tglRecoveryStamp.submit!=nullptr,tglRecoveryProbe.engines[0].vtable!=0 && tglRecoveryProbe.engines[1].vtable!=0,
-		tglFenceGuilty!=0,tglInitModeRegisters!=0 && tglInitHWSRegisters!=0,
-		__atomic_load_n(&tglHangWakeCounts[0],__ATOMIC_RELAXED),__atomic_load_n(&tglHangWakeCounts[1],__ATOMIC_RELAXED));
+#define WEX_GPU_JOURNAL_KEY NVRAM_PREFIX(LILU_VENDOR_GUID,"wex-gpu-journal")
+#define WEX_GPU_JOURNAL_PREV_KEY NVRAM_PREFIX(LILU_VENDOR_GUID,"wex-gpu-journal-prev")
+GPUJournal::Ring wexGPUJournal;
+IOSimpleLock *wexGPUJournalLock {};
+thread_call_t wexGPUJournalCall {};
+bool wexGPUJournalFeaturesLogged {}, wexGPUJournalPrevSaved {};
+uint32_t wexGPUJournalWrites[2] {}; // NVRAM copies attempted, succeeded
+uint32_t wexGPUJournalSeconds() {clock_sec_t s=0;clock_usec_t us=0;clock_get_calendar_microtime(&s,&us);return static_cast<uint32_t>(s);}
+void wexGPUJournalAppend(GPUJournal::Event e) {
+	if (!wexGPUJournalLock) return;
+	e.seconds=wexGPUJournalSeconds();
+	IOSimpleLockLock(wexGPUJournalLock);
+	wexGPUJournal.append(e);
+	IOSimpleLockUnlock(wexGPUJournalLock);
+	if (wexGPUJournalCall) thread_call_enter(wexGPUJournalCall);
+}
+size_t wexGPUJournalSnapshot(uint8_t (&out)[GPUJournal::Bytes]) {
+	if (!wexGPUJournalLock) return 0;
+	IOSimpleLockLock(wexGPUJournalLock);
+	const auto n=wexGPUJournal.serialize(out,sizeof(out));
+	IOSimpleLockUnlock(wexGPUJournalLock);
+	return n;
+}
+void wexGPUJournalFlush(thread_call_param_t,thread_call_param_t) {
+	uint8_t data[GPUJournal::Bytes] {};
+	const auto n=wexGPUJournalSnapshot(data);
+	if (!n) return;
+	__atomic_fetch_add(&wexGPUJournalWrites[0],1,__ATOMIC_RELAXED);
+	NVStorage storage;
+	if (!storage.init()) {storage.deinit();return;}
+	if (!wexGPUJournalPrevSaved) {
+		wexGPUJournalPrevSaved=true;
+		uint32_t size=0;
+		if (auto prev=storage.read(WEX_GPU_JOURNAL_KEY,size,NVStorage::OptRaw)) {
+			if (size==GPUJournal::Bytes) storage.write(WEX_GPU_JOURNAL_PREV_KEY,prev,size,NVStorage::OptRaw);
+			Buffer::deleter(prev);
+		}
+	}
+	if (storage.write(WEX_GPU_JOURNAL_KEY,data,static_cast<uint32_t>(n),NVStorage::OptRaw) && storage.sync())
+		__atomic_fetch_add(&wexGPUJournalWrites[1],1,__ATOMIC_RELAXED);
+	storage.deinit();
+}
+bool wexGPUJournalSerialize(void *,void *,OSSerialize *serializer) {
+	uint8_t data[GPUJournal::Bytes+8] {};
+	wexGPUJournalSnapshot(*reinterpret_cast<uint8_t (*)[GPUJournal::Bytes]>(data));
+	const uint32_t writes[2] {__atomic_load_n(&wexGPUJournalWrites[0],__ATOMIC_RELAXED),__atomic_load_n(&wexGPUJournalWrites[1],__ATOMIC_RELAXED)};
+	memcpy(data+GPUJournal::Bytes,writes,sizeof(writes));
+	auto out=OSData::withBytes(data,sizeof(data));if (!out) return false;
+	const bool ok=out->serialize(serializer);out->release();return ok;
+}
+void wexGPUJournalFeatures() {
+	if (__atomic_exchange_n(&wexGPUJournalFeaturesLogged,true,__ATOMIC_RELAXED)) return;
+	GPUJournal::Event e {};e.type=GPUJournal::Features;
+	e.v[0]=(tglRecoveryStamp.submit!=nullptr)|((tglRecoveryProbe.engines[0].vtable!=0 && tglRecoveryProbe.engines[1].vtable!=0)<<1)|
+		((tglFenceGuilty!=0)<<2)|((tglInitModeRegisters!=0 && tglInitHWSRegisters!=0)<<3);
+	e.v[1]=__atomic_load_n(&tglHangWakeCounts[0],__ATOMIC_RELAXED);e.v[2]=__atomic_load_n(&tglHangWakeCounts[1],__ATOMIC_RELAXED);
+	wexGPUJournalAppend(e);
 }
 }
-// One line at accelerator start, after the recovery hooks: proves the journal
-// reaches the persistent log and records which recovery features this boot has.
-static __attribute__((noinline)) void wexGPUJournalBoot(bool recoveryInstalled) {
-	if (recoveryInstalled) wexGPUJournalFeatures(true);
-	else os_log_error(OS_LOG_DEFAULT,"WEX-GPU features boot recovery=0 (single-pass recovery not installed)");
+// At accelerator start: allocate the journal (no NVRAM access) and publish it.
+static __attribute__((noinline)) void wexGPUJournalBoot(bool) {
+	if (!wexGPUJournalLock) wexGPUJournalLock=IOSimpleLockAlloc();
+	if (!wexGPUJournalCall) wexGPUJournalCall=thread_call_allocate(wexGPUJournalFlush,nullptr);
+	if (auto live=OSSerializer::forTarget(nullptr,wexGPUJournalSerialize)) {
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXGPUJournalLive",live);live->release();
+	}
 }
 // stage 0: entry (after GDRST and the donor's restore, before resubmission);
 // stage 1: after the native reset, WEX restores and killed-work completion.
 static __attribute__((noinline)) void wexGPUJournalReset(void *streamer,unsigned stage,bool sibling,
 	int32_t killedStamp,uint32_t wiped,bool forced,uint32_t stampBefore,uint32_t stampTarget) {
+	(void)stampBefore;
 	wexGPUJournalFeatures();
-	const auto seq=__atomic_add_fetch(&wexGPUJournalEvents,1,__ATOMIC_RELAXED);
 	TGLCSBIO io(streamer,0);io.acquire();
 	const uint32_t base=tglEngineBase(io);
 	auto rd=[&](uint32_t reg)->uint32_t {return base ? *reinterpret_cast<volatile uint32_t *>(io.bar+base+reg) : UINT32_MAX;};
-	const auto st=io.streamer;
-	const uint32_t port=*reinterpret_cast<uint32_t *>(st+0x50);
-	unsigned inflight=0;for (unsigned k=0;k<2;++k) inflight|=(*reinterpret_cast<void **>(st+0x30+16*k)!=nullptr)<<k;
-	os_log_error(OS_LOG_DEFAULT,"WEX-GPU reset#%u %s engine=%u base=0x%x sibling=%d killedStamp=%d wiped=0x%x "
-		"head=0x%x tail=0x%x acthd=0x%x ipehr=0x%x execlist=0x%x/0x%x mode=0x%x hws=0x%x/0x%x port=%u inflight=0x%x "
-		"stampForced=%d stamp=0x%x->0x%x",
-		seq,stage ? "end" : "begin",io.engine,base,sibling,killedStamp,wiped,
-		rd(0x34),rd(0x30),rd(0x74),rd(0x68),rd(0x234),rd(0x238),rd(0x29C),rd(0x80),
-		io.engine<arrsize(tglHWSPGA) ? tglHWSPGA[io.engine] : 0,port,inflight,forced,stampBefore,stampTarget);
+	GPUJournal::Event e {};e.engine=static_cast<uint8_t>(io.engine);
+	if (!stage) {
+		e.type=GPUJournal::ResetBegin;
+		e.v[0]=base|(uint32_t(sibling)<<31);e.v[1]=static_cast<uint32_t>(killedStamp);e.v[2]=wiped;
+		e.v[3]=rd(0x68);e.v[4]=rd(0x74);e.v[5]=rd(0x234);
+	} else {
+		e.type=GPUJournal::ResetEnd;
+		e.v[0]=rd(0x34);e.v[1]=rd(0x30);e.v[2]=rd(0x234);e.v[3]=rd(0x29C);e.v[4]=rd(0x80);
+		e.v[5]=(uint32_t(forced)<<31)|(stampTarget&0x7FFFFFFF);
+	}
+	wexGPUJournalAppend(e);
 }
 static void wexGPUJournalRecovery(uint32_t call,const TGLRecovery::Result &result,uint64_t before,uint64_t after) {
+	(void)call;
 	wexGPUJournalFeatures();
-	const auto seq=__atomic_add_fetch(&wexGPUJournalEvents,1,__ATOMIC_RELAXED);
 	uint64_t ns=0;absolutetime_to_nanoseconds(after-before,&ns);
-	// GT power state through the attributed ring's MMIO mapping (read only).
-	uint32_t rc6=UINT32_MAX,rpstat=UINT32_MAX,ackGT=UINT32_MAX;int32_t wakeCount=INT32_MIN;
+	uint32_t rc6=UINT32_MAX,rpstat=UINT32_MAX;int32_t wakeCount=INT32_MIN;
 	auto ring=reinterpret_cast<uint8_t *>(result.ring);
 	auto mmio=ring ? *reinterpret_cast<volatile uint8_t **>(ring+0x50) : nullptr;
 	if (mmio) {
 		rc6=*reinterpret_cast<volatile uint32_t *>(mmio+0xA094);
 		rpstat=*reinterpret_cast<volatile uint32_t *>(mmio+0x1381B4);
-		ackGT=*reinterpret_cast<volatile uint32_t *>(mmio+0x130044);
 	}
 	auto context=reinterpret_cast<uint8_t *>(result.context);
 	auto channel=context ? *reinterpret_cast<uint8_t **>(context+0xB8) : nullptr;
 	auto owner=channel ? *reinterpret_cast<uint8_t **>(channel+0x18) : nullptr;
 	if (owner) wakeCount=*reinterpret_cast<volatile int32_t *>(owner+0x1298);
 	const auto &r=result.release;const auto &c=result.completion;
-	os_log_error(OS_LOG_DEFAULT,"WEX-GPU recovery#%u call=%u engine=%u resetOK=%d index=%u failures=%u->%u durationUs=%llu "
-		"blitStamp=%u target=0x%x observed=0x%x release=busy:%u sem:%u stalled:%u resets:%u ok:%u ipehr=0x%x->0x%x "
-		"completion=%d 0x%x->0x%x rcState=0x%x rpstat1=0x%x curMHz=%u fwAckGT=0x%x gtWakeCount=%d hangWake=%u/%u",
-		seq,call,result.engine,result.resetOK,result.index,result.failuresBefore,result.failuresAfter,ns/1000,
-		static_cast<unsigned>(result.stamp),result.targetStamp,result.observedStamp,
-		r.busy,r.semaphore,r.stalled,r.resets,r.resetOK,r.ipehr,r.ipehrAfter,
-		c.forced,c.before,c.target,rc6,rpstat,rpstat==UINT32_MAX ? 0U : ((rpstat>>11)&0x1FF)*50/3,ackGT,wakeCount,
-		__atomic_load_n(&tglHangWakeCounts[0],__ATOMIC_RELAXED),__atomic_load_n(&tglHangWakeCounts[1],__ATOMIC_RELAXED));
+	const uint32_t mhz=rpstat==UINT32_MAX ? 0U : ((rpstat>>11)&0x1FF)*50/3;
+	GPUJournal::Event e {};e.type=GPUJournal::Recovery;e.engine=result.engine;
+	e.v[0]=uint32_t(result.resetOK)|(uint32_t(static_cast<uint8_t>(result.stamp))<<1)|(uint32_t(c.forced)<<3)|(result.index<<8);
+	e.v[1]=((result.failuresBefore&0xFFFF)<<16)|(result.failuresAfter&0xFFFF);
+	e.v[2]=static_cast<uint32_t>(ns/1000);
+	e.v[3]=(r.busy&0xFF)|((r.semaphore&0xFF)<<8)|((r.stalled&0xFF)<<16)|((r.resets&0xFF)<<24);
+	e.v[4]=rc6;e.v[5]=(mhz&0xFFFF)|(static_cast<uint32_t>(wakeCount&0xFFFF)<<16);
+	wexGPUJournalAppend(e);
 }
 void XE::wrapTGLCSBReset(void *streamer) {
  tglCSBSnapshot(streamer,0);
