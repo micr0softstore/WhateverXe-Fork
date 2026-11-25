@@ -19872,7 +19872,8 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	if (!fb) return;
 	const auto paths=*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x49E8);
 	if (!paths) {
-		// The lid path. IOGraphics sends kConnectionProbe ('prob') to the built-in
+		// The lid path. IOGraphics sends kConnectionProbe ('prob', value 1; the donor
+		// ignores any other value) to the built-in
 		// framebuffer; the donor's connectionProbe queries the clamshell ('clam') and
 		// acts only when it differs from the state stored at controller+0xE54
 		// (requires controller+0xE56). On an open lid it then allocates the built-in
@@ -19898,7 +19899,7 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 			IOReturn result=kIOReturnUnsupported;
 			if (controller && controller[0xE56]) {
 				controller[0xE54]=1;
-				result=static_cast<IOFramebuffer *>(target)->setAttributeForConnection(0,kConnectionProbe,0);
+				result=static_cast<IOFramebuffer *>(target)->setAttributeForConnection(0,kConnectionProbe,1);
 			}
 			snap(record+3);record[6]=static_cast<uint32_t>(result);
 			return result;
@@ -19916,12 +19917,14 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	}
 	panelReprobeFB=nullptr;fb->release();
 }
-// VoodooI2CHID (2.9.1) reads IOFBTransform from the built-in framebuffer on every
-// touch report without a null check and panics while the property is missing
-// (early boot, or a panel that got no path). IOFramebuffer replaces this default
-// (0, unrotated) once the display is set up; an existing value is never changed.
+// VoodooI2CHID (2.9.1) reads IOFBTransform on every touch report, without a null
+// check, from the framebuffer of the first registered IODisplay (HDMI when booted
+// with it connected, otherwise the panel) and panics while the property is still
+// missing early in boot. Give every framebuffer that reaches path allocation (before
+// its IODisplay exists) the default 0 (unrotated); IOFramebuffer replaces it once
+// the display is set up, and an existing value is never changed.
 void panelDefaultTransform(void *object) {
-	if (!object || *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(object)+0x1DC)!=0) return;
+	if (!object) return;
 	auto service=static_cast<IOService *>(object);
 	if (!service->getProperty("IOFBTransform")) service->setProperty("IOFBTransform",0ULL,64);
 }
