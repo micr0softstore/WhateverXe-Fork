@@ -16418,31 +16418,6 @@ namespace {
 constexpr uint32_t wexStallSeconds=15;
 thread_call_t wexStallCall {};
 uint32_t wexStallStage {},wexStallGeneration {};uint64_t wexStallDetail {};
-// -wex-stall-panic: turn a stalled accelerator startup into a kernel panic whose
-// message carries WEX's last startup events. Panic reports are kept in NVRAM by
-// the OS at panic time (unlike the unified log of a boot that never settles).
-// A boot that freezes without panicking means even thread calls stopped.
-bool wexStallPanic {},wexAccelStarted {};
-thread_call_t wexBootWatchdogCall {};
-constexpr uint32_t wexBootWatchdogSeconds=90;
-struct WexStageEvent {uint32_t stage,done,ms;};
-WexStageEvent wexStageHistory[8] {};uint32_t wexStageCount {};
-uint32_t wexUptimeMs() {uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return static_cast<uint32_t>(ns/1000000ULL);}
-[[noreturn]] void wexStallPanicNow(const char *why,uint32_t stage) {
-	char events[8*28+1] {};size_t used=0;
-	const uint32_t count=__atomic_load_n(&wexStageCount,__ATOMIC_ACQUIRE),kept=count<8 ? count : 8;
-	for (uint32_t i=0;i<kept && used<sizeof(events);++i) {
-		const auto &e=wexStageHistory[(count-kept+i)%8];
-		const int n=snprintf(events+used,sizeof(events)-used,"%u%s@%us ",e.stage,e.done ? "+" : "-",e.ms/1000);
-		if (n<0) break;used+=static_cast<size_t>(n);
-	}
-	panic("WhateverXe stall panic: %s (stage %u, %us after boot). Last accelerator events (stage, - begin / + done, @uptime): %s",
-		why,stage,wexUptimeMs()/1000,events);
-}
-void wexBootWatchdogFired(thread_call_param_t,thread_call_param_t) {
-	if (!__atomic_load_n(&wexAccelStarted,__ATOMIC_ACQUIRE))
-		wexStallPanicNow("accelerator start not finished 90 s after WhateverXe loaded",__atomic_load_n(&wexStallStage,__ATOMIC_RELAXED));
-}
 void wexStallFired(thread_call_param_t generation,thread_call_param_t) {
 	if (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(generation))!=__atomic_load_n(&wexStallGeneration,__ATOMIC_ACQUIRE)) return;
 	uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);
@@ -16453,15 +16428,10 @@ void wexStallFired(thread_call_param_t generation,thread_call_param_t) {
 	e.seconds=wexGPUJournalSeconds();
 	IOSimpleLockLock(wexGPUJournalLock);wexGPUJournal.append(e);IOSimpleLockUnlock(wexGPUJournalLock);
 	wexGPUJournalFlush(nullptr,nullptr); // this thread call is already outside the stalled path
-	// Startup only: later stage events (normal use) are recorded, never panicked on.
-	if (wexStallPanic && !__atomic_load_n(&wexAccelStarted,__ATOMIC_ACQUIRE))
-		wexStallPanicNow("accelerator startup stage still running after 15 s",e.v[0]);
 }
 }
 static void wexGPUJournalStage(uint32_t stage,bool done,uint64_t detail) {
 	if (!wexStallCall) return;
-	{const auto i=__atomic_fetch_add(&wexStageCount,1,__ATOMIC_ACQ_REL);wexStageHistory[i%8]={stage,done,wexUptimeMs()};}
-	if (stage==2 && done) __atomic_store_n(&wexAccelStarted,true,__ATOMIC_RELEASE);
 	if (done) {
 		if (stage==__atomic_load_n(&wexStallStage,__ATOMIC_RELAXED)) {__atomic_add_fetch(&wexStallGeneration,1,__ATOMIC_RELEASE);thread_call_cancel(wexStallCall);}
 		return;
@@ -16476,11 +16446,6 @@ static __attribute__((noinline)) void wexGPUJournalBoot(bool) {
 	if (!wexGPUJournalLock) wexGPUJournalLock=IOSimpleLockAlloc();
 	if (!wexGPUJournalCall) wexGPUJournalCall=thread_call_allocate(wexGPUJournalFlush,nullptr);
 	if (!wexStallCall) wexStallCall=thread_call_allocate(wexStallFired,nullptr);
-	if (!wexBootWatchdogCall && checkKernelArgument("-wex-stall-panic")) {
-		wexStallPanic=true;wexBootWatchdogCall=thread_call_allocate(wexBootWatchdogFired,nullptr);
-		uint64_t deadline=0;clock_interval_to_deadline(wexBootWatchdogSeconds,NSEC_PER_SEC,&deadline);
-		if (wexBootWatchdogCall) thread_call_enter_delayed(wexBootWatchdogCall,deadline);
-	}
 	if (auto live=OSSerializer::forTarget(nullptr,wexGPUJournalSerialize)) {
 		IORegistryEntry::getRegistryRoot()->setProperty("WEXGPUJournalLive",live);live->release();
 	}
