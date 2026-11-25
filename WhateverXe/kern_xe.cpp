@@ -19857,8 +19857,8 @@ void XE::tglObserveConfig(void *controller, void *request, void *output, bool te
 // no path and is never treated as connected; an HDMI hot-plug does not retry it.
 // A lid close/open does: the built-in connection is re-probed and the display
 // policy re-commits resources with the panel included. Do the same once the
-// desktop is up: send framebuffer 0 the connection probe a lid change sends,
-// until it owns a display path.
+// desktop is up: replay the lid-open connection probe on framebuffer 0 until it
+// owns a display path.
 // Opt-out: -wex-no-panel-reprobe. WEXPanelReprobe: {probes, path count after last}.
 namespace {
 constexpr uint32_t panelReprobeDelays[] {30,60,120}; // seconds after the failure
@@ -19870,14 +19870,21 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	if (!fb) return;
 	const auto paths=*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x49E8);
 	if (!paths) {
-		// The lid path: IOGraphics sends kConnectionProbe ('prob') to the built-in
-		// framebuffer; the donor's setAttributeForConnection runs connectionProbe,
-		// which allocates the built-in display (getBuiltInPort,
-		// allocateBootDisplayResources). Run it in the framebuffer's work loop,
-		// as IOGraphics does.
+		// The lid path. IOGraphics sends kConnectionProbe ('prob') to the built-in
+		// framebuffer; the donor's connectionProbe queries the clamshell ('clam') and
+		// acts only when it differs from the state stored at controller+0xE54
+		// (requires controller+0xE56). On an open lid it then allocates the built-in
+		// display (getBuiltInPort, allocateBootDisplayResources), marks framebuffer 0
+		// connected and runs its hot-plug handler. A lid that never closed is no
+		// change, so first store "closed": an open lid then reads as the lid-open
+		// transition; a really closed lid still reads as no change. In the
+		// framebuffer's work loop, as IOGraphics does.
 		auto framebuffer=static_cast<IOFramebuffer *>(fb->metaCast("IOFramebuffer"));
 		auto loop=framebuffer ? framebuffer->getWorkLoop() : nullptr;
 		if (loop) loop->runAction([](OSObject *target,void *,void *,void *,void *)->IOReturn {
+			auto controller=*reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(target)+0x1D0);
+			if (!controller || !controller[0xE56]) return kIOReturnUnsupported;
+			controller[0xE54]=1;
 			return static_cast<IOFramebuffer *>(target)->setAttributeForConnection(0,kConnectionProbe,0);
 		},framebuffer);
 		++panelReprobeAttempt;
