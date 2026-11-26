@@ -125,6 +125,7 @@
     "-tglnohostrps"
   ],
   "-wex-noccs": [],
+  "-wex-no-mtlcounterfix": [],
   "-wex-no-panel-reprobe": [],
   "-wex-tgl-no-hangwake": [],
   "-wex-tgl-hold-render-wake": [
