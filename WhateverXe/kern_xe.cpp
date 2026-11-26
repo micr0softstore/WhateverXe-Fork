@@ -9950,6 +9950,9 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		if(p.status!=Display13WM::Status::Complete) {
 			snprintf(property,sizeof(property),"N97FBPipe%u%sWMFailureInputs",pipe,cursor ? "Cursor" : "Primary");
 			if(!root->getProperty(property))root->setProperty(property,inputs,sizeof(inputs));
+			// The failed plan itself (status, width, htotal, adjusted pixel rate, allocation).
+			snprintf(property,sizeof(property),"N97FBPipe%u%sWMFailure",pipe,cursor ? "Cursor" : "Primary");
+			if(!root->getProperty(property))root->setProperty(property,record,sizeof(record));
 		}
 	}
 }

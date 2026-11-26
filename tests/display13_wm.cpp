@@ -469,9 +469,22 @@ int main() {
     assert(!linearLevel(1920,2200,148500000,5000,4096).enable);
     assert(linearLevel(64,100,10000000,3,100).blocks==3); // Both byte counts below one block select method2.
     assert(!linearLevel(0,2200,148500000,3,2008).enable);
-    assert(!linearLevel(1920,1900,148500000,3,2008).enable);
+    // A downscaled plane is wider than the pipe line: macOS mirroring a 3840-wide
+    // desktop onto the 1920x1200 panel (htotal 2104, 156.1 MHz, 3.6x downscale).
+    // The former width<=htotal rule rejected it and latched a sticky WM fault.
+    // Independent hand calculation, 641 DDB blocks, 3 us:
+    //  561.96 MHz: line time 4 us > 3 us -> method1 14.17 blocks; 31 blocks per
+    //  line floor; 1 line; minimum 31+4+1. Double-counted downscale 2023.056 MHz:
+    //  line time 2 us -> method2 3 lines x 31 = 93 -> 94 blocks; minimum 94+10+1.
+    {const auto m=linearLevel(3840,2104,561960000ULL,3,641);assert(m.enable && m.blocks==31 && m.lines==1 && m.minimum==36);}
+    {const auto m=linearLevel(3840,2104,2023056000ULL,3,641);assert(m.enable && m.blocks==94 && m.lines==3 && m.minimum==105);}
+    assert(yTiledLevel(3840,2104,561960000ULL,3,641).enable);
+    assert(!linearLevel(1920,0,148500000,3,2008).enable && !yTiledLevel(1920,0,148500000,3,2008).enable);
+    assert(!linearLevel(16385,2104,148500000,3,4096).enable);
+    assert(linearLevel(1920,2200,MaxPlanePixelHz,3,4096).enable && !linearLevel(1920,2200,MaxPlanePixelHz+1,3,4096).enable);
     assert(!linearLevel(1920,2200,0,3,2008).enable);
     // All supported arithmetic remains bounded even at maximum PCODE block time.
     assert(!linearLevel(16384,16384,2000000000ULL,65793,4096).enable);
+    assert(!linearLevel(16384,16384,MaxPlanePixelHz,65793,4096).enable && !yTiledLevel(16384,16384,MaxPlanePixelHz,65793,4096).enable);
     puts("AlderLakeN WM fixtures passed: live PCODE protocol/errors, latency sanitization, Display13 RGB/cursor/SAGV equations, nine-register programming, frame/live-surface latch, bounded failures, and DDB/255-line bounds");
 }

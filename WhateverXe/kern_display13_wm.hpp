@@ -104,12 +104,20 @@ struct Plan {
     uint64_t pixelHz {};
     bool yTiled {};
 };
+// Plane levels take the plane's source width, the pipe htotal and the plane's
+// downscale-adjusted pixel rate (native adjustPixelClockForWatermarks; Linux
+// skl_compute_plane_wm method 2). A downscaled plane is wider than the pipe line
+// (macOS mirroring a 3840-wide desktop onto a 1920x1200 panel: width 3840,
+// htotal 2104) and its adjusted rate can exceed 2 GHz (up to ~3x per axis on a
+// ~1.3 GHz pipe); neither is an invalid input. The bound only keeps the
+// arithmetic exact: 65793 us x 16 GHz x 4 stays far below 2^64.
+constexpr uint64_t MaxPlanePixelHz=16000000000ULL;
 // Linear 32bpp RGB8888 or RGB2101010. The +1 block in blocks-per-line and method1, one-line
 // minimum, 10% DDB margin and strict allocation inequality are all required.
 inline Level linearLevel(uint32_t width,uint32_t htotal,uint64_t pixelHz,uint32_t latencyUs,uint32_t allocation) {
     Level l;
-    if(!latencyUs || !width || width>16384 || htotal<width || htotal>16384 ||
-       !pixelHz || pixelHz>2000000000ULL || latencyUs>65793 || !allocation || allocation>4096)return l;
+    if(!latencyUs || !width || width>16384 || !htotal || htotal>16384 ||
+       !pixelHz || pixelHz>MaxPlanePixelHz || latencyUs>65793 || !allocation || allocation>4096)return l;
     const auto bpl=ceilDiv(uint64_t(width)*4,512)+1;
     const auto lineTime=ceilDiv(uint64_t(htotal)*1000000,pixelHz);
     const auto method1=fixedDiv(uint64_t(latencyUs)*pixelHz*4,512000000)+65536;
@@ -164,8 +172,8 @@ inline bool cursorMatches(uint32_t control,uint32_t width,bool allowDisabled=fal
 }
 inline Level yTiledLevel(uint32_t width,uint32_t htotal,uint64_t pixelHz,uint32_t latencyUs,uint32_t allocation) {
     Level l;
-    if(!latencyUs || !width || width>16384 || htotal<width || htotal>16384 ||
-       !pixelHz || pixelHz>2000000000ULL || latencyUs>65793 || !allocation || allocation>4096)return l;
+    if(!latencyUs || !width || width>16384 || !htotal || htotal>16384 ||
+       !pixelHz || pixelHz>MaxPlanePixelHz || latencyUs>65793 || !allocation || allocation>4096)return l;
     const auto tileBlocks=ceilDiv(uint64_t(width)*4*4,512)+1;
     const auto bpl=tileBlocks*65536/4;
     auto selected=ceilDiv(uint64_t(latencyUs)*pixelHz,uint64_t(htotal)*1000000)*bpl;
