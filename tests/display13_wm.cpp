@@ -319,6 +319,29 @@ int main() {
     assert(clockFits(cursorClockPlan,400000000) && !clockFits(cursorClockPlan,399999999));
     clockPlan.pipePixelHz=200000000;clockPlan.pipeLineTime=pipeLineTime(p.htotal,clockPlan.pipePixelHz);
     assert(!clockFits(clockPlan,384000000));
+    // Latch input reasons. A plan that only lacks CDCLK, and fits at the maximum,
+    // waits for the native raise (mirroring switches the panel to a downscaled
+    // 3840-wide source before CDCLK follows); every other failure stays Input.
+    {
+        auto s=committed.snapshot(p);
+        assert(!latchInputReasons(s,297000000));
+        const auto low=latchInputReasons(s,296999999);
+        assert(low && !(low&~LatchInput::ClockOnly) && (low&LatchInput::PrimaryRate));
+        assert(clockPending(s,296999999,1305600000));
+        assert(!clockPending(s,296999999,296999999));   // no higher clock to wait for
+        assert(!clockPending(s,297000000,1305600000));  // nothing to wait for
+        auto noSAGV=p;noSAGV.sagv.enable=false;
+        const auto t2=committed.snapshot(noSAGV);
+        assert(latchInputReasons(t2,1305600000)==LatchInput::PrimarySAGV && !clockPending(t2,296999999,1305600000));
+        auto mismatch=s;mismatch.pipeLineTime=s.pipeLineTime+1;
+        assert((latchInputReasons(mismatch,1305600000)&LatchInput::LineTimeMismatch) && !clockPending(mismatch,296999999,1305600000));
+        auto noPrimary=s;noPrimary.primary=nullptr;
+        assert(latchInputReasons(noPrimary,1305600000)&LatchInput::NoPrimary);
+        auto badPipe=s;badPipe.pipeIndex=3;
+        assert((latchInputReasons(badPipe,1305600000)&LatchInput::Pipe) && !clockPending(badPipe,296999999,1305600000));
+        // A rate that does not fit even at the maximum clock is not waited for.
+        assert(!clockPending(s,296999999,297000000-2));
+    }
     LatchIO afterCrawl(p);afterCrawl.clock=1305600000;
     assert(latch(afterCrawl,afterCrawl.snapshot(p)).status==Status::Complete && afterCrawl.writes.empty());
     LatchIO sameFrame(p);sameFrame.frozen=true;

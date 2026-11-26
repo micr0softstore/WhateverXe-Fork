@@ -302,6 +302,45 @@ inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
             s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
 }
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
+// Which latch input conditions fail (see latch()), as a bit mask for diagnosis.
+namespace LatchInput {
+constexpr uint32_t Pipe=1,Transcoders=2,NoPrimary=4,PrimaryStatus=8,PrimaryWM0=0x10,PrimarySAGV=0x20,
+    NoClock=0x40,PrimaryRate=0x80,PipeRate=0x100,LineTimeMismatch=0x200,LineTimeRange=0x400,
+    NoCursor=0x800,CursorStatus=0x1000,CursorSAGV=0x2000,CursorRate=0x4000;
+constexpr uint32_t ClockOnly=NoClock|PrimaryRate|PipeRate|CursorRate;
+}
+inline uint32_t latchInputReasons(const Snapshot &s,uint64_t nativeHz) {
+    using namespace LatchInput;
+    uint32_t r=0;
+    if(s.pipeIndex>=3)r|=Pipe;
+    if(!s.transcoders.valid())r|=Transcoders;
+    if(!s.primary)return r|NoPrimary;
+    if(s.primary->status!=Status::Complete)r|=PrimaryStatus;
+    if(!s.primary->normal[0].enable)r|=PrimaryWM0;
+    if(!s.primary->sagv.enable)r|=PrimarySAGV;
+    if(!nativeHz)r|=NoClock;
+    if(!s.primary->pixelHz || s.primary->pixelHz>nativeHz/2)r|=PrimaryRate;
+    if(!s.pipePixelHz || s.pipePixelHz>nativeHz/2)r|=PipeRate;
+    if(s.pipeLineTime!=pipeLineTime(s.primary->htotal,s.pipePixelHz))r|=LineTimeMismatch;
+    if(!s.pipeLineTime || s.pipeLineTime>511)r|=LineTimeRange;
+    if(s.cursorActive) {
+        if(!s.cursor)r|=NoCursor;
+        else {
+            if(s.cursor->status!=Status::Complete)r|=CursorStatus;
+            if(!s.cursor->sagv.enable)r|=CursorSAGV;
+            if(!s.cursor->pixelHz || s.cursor->pixelHz>nativeHz/2)r|=CursorRate;
+        }
+    }
+    return r;
+}
+// The plan is otherwise valid and only the current CDCLK is too low for its
+// rates, while the maximum CDCLK would fit them: a mode change can switch a plane
+// to a downscaled source (mirroring) before the native hot-plug path raises
+// CDCLK. That is a wait for the clock, not an invalid plan.
+inline bool clockPending(const Snapshot &s,uint64_t nativeHz,uint64_t maxHz) {
+    // Non-clock reasons do not depend on the clock: still failing at maxHz.
+    return latchInputReasons(s,nativeHz) && maxHz>nativeHz && !latchInputReasons(s,maxHz);
+}
 struct Latch {
     Status status {Status::Unavailable};
     uint32_t frameBefore {},frameAfter {},waitUs {},budgetUs {},lastReg {},expected {},observed {};

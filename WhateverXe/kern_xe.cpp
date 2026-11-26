@@ -10201,8 +10201,29 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
 		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
 	};
-	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
-	return Display13WM::latch(io,expected);
+	// First input rejection per pipe: which latch conditions failed, with rates
+	// and clocks (N97FBWMLatchInput[Pipe<n>]: reasons, plane/pipe/cursor Hz,
+	// current and maximum native clock, plane width/htotal/allocation).
+	Display13FBClockIO maxIO {c.map};const auto maxHz=Display13Clock::read(maxIO,display13ClockVariant()).nativeMaxHz();
+	const auto publishInput=[&](uint64_t clockHz,bool pending) {
+		const auto &w=c.pipe[pipe].wm[0];
+		uint64_t q[12] {1,Display13WM::latchInputReasons(expected,clockHz),w.pixelHz,pipePixel,
+			cursor ? c.pipe[pipe].wm[1].pixelHz : 0,clockHz,maxHz,w.width,w.htotal,w.allocation,pending,
+			static_cast<uint64_t>(w.status)|(uint64_t(w.sagv.enable)<<8)|(uint64_t(w.normal[0].enable)<<9)};
+		adlnPublishMemory("N97FBWMLatchInput",pipe,q,sizeof(q),true);
+	};
+	if(!Display13WM::clockFits(expected,targetHz)) {
+		// Only the clock is short and a CDCLK raise would cover it: wait for the
+		// native raise (retried on the next flush) instead of a sticky fault.
+		const bool pending=Display13WM::clockPending(expected,targetHz,maxHz);
+		publishInput(targetHz,pending);
+		result.status=pending ? Display13WM::Status::Unavailable : Display13WM::Status::Input;
+		if(pending)result.check=Display13WM::LatchCheck::Clock;
+		return result;
+	}
+	result=Display13WM::latch(io,expected);
+	if(result.status==Display13WM::Status::Input)publishInput(expected.nativeClockHz,false);
+	return result;
 }
 
 // Called under the existing native FB mutex and display owner lock only
