@@ -65,6 +65,7 @@ struct XE {
  bool processFramebufferAGDC(KernelPatcher&,size_t,uintptr_t,size_t){return agdcOK;}
  bool processFramebufferTraining(KernelPatcher&,size_t,uintptr_t,size_t){return trainingOK;}
  bool processPanelReplug(KernelPatcher&,size_t,uintptr_t,size_t){return true;}
+ bool processHDMIDepth(KernelPatcher&,size_t,uintptr_t,size_t){return true;}
  bool backend(KernelPatcher&,size_t,uintptr_t,size_t){++backendCalls;
   assert(framebufferDonorAttempted && orgFramebufferStart && commonRuntimeCalls==1);
   IOService c;assert(!wrapFramebufferStart(&c,&c));return backendOK;}

@@ -826,6 +826,10 @@ private:
  __attribute__((noinline)) bool processPanelReplug(KernelPatcher &,size_t,mach_vm_address_t,size_t);
  mach_vm_address_t orgTGLIsHPDLow {}, tglInvokeHotplug {};
  static bool wrapTGLIsHPDLow(void *port);
+ // HDMI colour depth (kern_hdmi_depth.hpp).
+ __attribute__((noinline)) bool processHDMIDepth(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+ mach_vm_address_t orgTGLSetLinkConfig {};
+ static uint32_t wrapTGLSetLinkConfig(void *port, void *config);
  static bool wrapFramebufferStart(IOService *,IOService *);
  static bool wrapFramebufferInit(IOService *,IOService *,uint32_t);
  static bool wrapFramebufferComputeLanes(void *,const void *,uint32_t,uint32_t,uint32_t *);

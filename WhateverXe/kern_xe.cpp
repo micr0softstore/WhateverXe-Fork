@@ -90,6 +90,7 @@
 #include "kern_tgl_noccs.hpp"
 #include "kern_gpu_journal.hpp"
 #include "kern_panel_replug.hpp"
+#include "kern_hdmi_depth.hpp"
 #include "kern_display_snapshot.hpp"
 #include <Headers/kern_nvram.hpp>
 #include "kern_tgl_aux_call.hpp"
@@ -7695,6 +7696,41 @@ bool XE::processPanelReplug(KernelPatcher &patcher,size_t index,mach_vm_address_
  return true;
 }
 
+// HDMI colour depth (kern_hdmi_depth.hpp): exact entry, one route.
+bool XE::processHDMIDepth(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ using namespace HDMIDepth;
+ if(checkKernelArgument("-wex-hdmi-deepcolor") || !matches(reinterpret_cast<const uint8_t *>(address),size))return false;
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,entry.symbol,address,size);patcher.clearError();
+ if(fn!=address+entry.offset)return false;
+ KernelPatcher::RouteRequest route(entry.symbol,wrapTGLSetLinkConfig,orgTGLSetLinkConfig);
+ const bool routed=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
+ if(!routed){orgTGLSetLinkConfig=0;return false;}
+ return true;
+}
+
+// A TMDS port asks for 8 bits per component instead of 10 (kern_hdmi_depth.hpp).
+// WEXHDMIDepth: {calls, clamps, last DDI, last TMDS, last flags in, last flags out}.
+uint32_t XE::wrapTGLSetLinkConfig(void *port,void *config) {
+ using namespace HDMIDepth;
+ uint8_t copy[ConfigBytes];
+ if(port && config) {
+  auto p=static_cast<uint8_t *>(port);
+  auto portConfig=*reinterpret_cast<const uint32_t **>(p+0x548);
+  uint32_t flags=0;memcpy(&flags,static_cast<uint8_t *>(config)+FlagsOffset,sizeof(flags));
+  const bool tmds=portConfig && portConfig[0]<9 && *reinterpret_cast<uint32_t *>(p+0x120)==portConfig[0] &&
+   callbackXE->framebufferHDMIEligible(portConfig);
+  const auto out=tmds ? clamp(flags) : flags;
+  static uint32_t record[6] {};
+  ++record[0];
+  if(out!=flags) {
+   memcpy(copy,config,ConfigBytes);memcpy(copy+FlagsOffset,&out,sizeof(out));config=copy;++record[1];
+  }
+  record[2]=portConfig ? portConfig[0] : UINT32_MAX;record[3]=tmds;record[4]=flags;record[5]=out;
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepth",record,sizeof(record));
+ }
+ return FunctionCast(wrapTGLSetLinkConfig,callbackXE->orgTGLSetLinkConfig)(port,config);
+}
+
 bool XE::processDisplay13Training(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!adlnOutputWiring.links())return true;
  using namespace FramebufferTrainingNative;
@@ -13139,6 +13175,7 @@ bool XE::processFramebufferCommon(KernelPatcher &patcher,size_t index,mach_vm_ad
  framebufferTrainingHooksReady=processFramebufferTraining(patcher,index,address,size);
  // Optional; without it the panel keeps the lid probe alone.
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReplugReady",framebufferTrainingHooksReady && processPanelReplug(patcher,index,address,size));
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthReady",framebufferTrainingHooksReady && processHDMIDepth(patcher,index,address,size));
  const bool ready=tglSonomaSurfaceFramebufferReady && tglPlatformNVRAMReady && probe && tglFramebufferInitReady && laneReady && agdc && runtime && framebufferTrainingHooksReady;
  uint32_t record[]={4,tglPlatformNVRAMReady,probe,tglFramebufferInitReady,tglSonomaSurfaceFramebufferReady,laneReady,agdc,runtime,framebufferTrainingHooksReady,ready};
  auto root=IORegistryEntry::getRegistryRoot();
