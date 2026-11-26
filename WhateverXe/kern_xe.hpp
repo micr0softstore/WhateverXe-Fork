@@ -86,6 +86,10 @@ public:
     void setHostWakeRecoveryReady(bool ready) { hostWakeRecoveryReady=ready; }
     void setHostFramebufferEvent(mach_vm_address_t event) { hostFramebufferEvent=event; }
 
+	// Built-in panel replug (kern_panel_replug.hpp): the holder's port when its
+	// DDI matches, and the donor hot-plug handler in the controller work loop.
+	static void *panelReplugPortFor(uint32_t ddi);
+	static void panelReplugHotplug(void *controller, uint32_t ddi);
 private:
     bool adlpLoadOnly {};
     bool processADLPLoadOnly(KernelPatcher &,size_t,mach_vm_address_t,size_t);
@@ -818,6 +822,10 @@ private:
  uint32_t framebufferProtocolCalls {};
  void *framebufferStartedController {};
  __attribute__((noinline)) bool processFramebufferTraining(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+ // Built-in panel replug after an external-display firmware boot (kern_panel_replug.hpp).
+ __attribute__((noinline)) bool processPanelReplug(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+ mach_vm_address_t orgTGLIsHPDLow {}, tglInvokeHotplug {};
+ static bool wrapTGLIsHPDLow(void *port);
  static bool wrapFramebufferStart(IOService *,IOService *);
  static bool wrapFramebufferInit(IOService *,IOService *,uint32_t);
  static bool wrapFramebufferComputeLanes(void *,const void *,uint32_t,uint32_t,uint32_t *);

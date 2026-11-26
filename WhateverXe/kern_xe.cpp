@@ -89,6 +89,7 @@
 #include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_noccs.hpp"
 #include "kern_gpu_journal.hpp"
+#include "kern_panel_replug.hpp"
 #include <Headers/kern_nvram.hpp>
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -7677,6 +7678,22 @@ bool XE::processFramebufferTraining(KernelPatcher &patcher,size_t index,mach_vm_
  return true;
 }
 
+// Built-in panel replug (kern_panel_replug.hpp): exact entries, one route on the
+// port's HPD read; the hot-plug handler is called, not routed.
+bool XE::processPanelReplug(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ using namespace PanelReplug;
+ if(checkKernelArgument("-wex-no-panel-reprobe") || !tglPortByDDI || !matches(reinterpret_cast<const uint8_t *>(address),size))return false;
+ for(const auto &e:entries) {
+  const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,e.symbol,address,size);patcher.clearError();
+  if(fn!=address+e.offset)return false;
+ }
+ KernelPatcher::RouteRequest route(entries[HPDLow].symbol,wrapTGLIsHPDLow,orgTGLIsHPDLow);
+ const bool routed=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
+ if(!routed){orgTGLIsHPDLow=0;return false;}
+ tglInvokeHotplug=address+entries[Hotplug].offset;
+ return true;
+}
+
 bool XE::processDisplay13Training(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!adlnOutputWiring.links())return true;
  using namespace FramebufferTrainingNative;
@@ -13119,6 +13136,8 @@ bool XE::processFramebufferCommon(KernelPatcher &patcher,size_t index,mach_vm_ad
  const bool agdc=processFramebufferAGDC(patcher,index,address,size);
  const bool runtime=processFramebufferDonorRuntime(patcher,index,address,size);
  framebufferTrainingHooksReady=processFramebufferTraining(patcher,index,address,size);
+ // Optional; without it the panel keeps the lid probe alone.
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReplugReady",framebufferTrainingHooksReady && processPanelReplug(patcher,index,address,size));
  const bool ready=tglSonomaSurfaceFramebufferReady && tglPlatformNVRAMReady && probe && tglFramebufferInitReady && laneReady && agdc && runtime && framebufferTrainingHooksReady;
  uint32_t record[]={4,tglPlatformNVRAMReady,probe,tglFramebufferInitReady,tglSonomaSurfaceFramebufferReady,laneReady,agdc,runtime,framebufferTrainingHooksReady,ready};
  auto root=IORegistryEntry::getRegistryRoot();
@@ -19850,27 +19869,99 @@ void XE::tglObserveConfig(void *controller, void *request, void *output, bool te
 }
 
 // Built-in panel after a firmware boot on an external display (ThinkPad X1 Yoga
-// Gen 7 booted with HDMI connected). The firmware lights only HDMI, on pipe A, and
-// the donor makes it the boot display on boot pipe 0 (controller+0xD58). The
-// donor's allocateDisplayPathResources then requests pipe 0 for framebuffer 0 on a
-// controller with +0xE55 set and allocatePath(0) has no fallback, so the panel gets
-// no path and is never treated as connected; an HDMI hot-plug does not retry it.
-// A lid close/open does: the built-in connection is re-probed and the display
-// policy re-commits resources with the panel included. Do the same once the
-// desktop is up: replay the lid-open connection probe on framebuffer 0 until it
-// owns a display path.
-// Opt-out: -wex-no-panel-reprobe. WEXPanelReprobe: {probes, path count after last,
-// then per attempt the probed donor fields before/after and the result}.
+// Gen 7 booted with HDMI connected). Part 1 (kern_panel_replug.hpp): the external
+// display adopted boot pipe 0, the only pipe the panel can use; replug it natively
+// so that it moves to another pipe. Part 2: replay the lid-open connection probe
+// on framebuffer 0 until it owns a display path (a lid close/open re-probes the
+// built-in connection and commits resources with the panel included).
+// Opt-out: -wex-no-panel-reprobe (both parts). WEXPanelReplug: {stage, DDI, holder
+// paths before, polls, holder paths and boot flag at release, holder and panel
+// paths at the first probe}. WEXPanelReprobe: {probes, path count after last, then
+// per attempt the probed donor fields before/after and the result}.
 namespace {
 constexpr uint32_t panelReprobeDelays[] {30,60,120}; // seconds after the failure
 thread_call_t panelReprobeCall {};
 IOService *panelReprobeFB {};
 uint32_t panelReprobeState[3][7] {};
 uint32_t panelReprobeAttempt {};
+// Part 1 state. panelHolderFB: the external framebuffer that adopted boot pipe 0.
+IOService *panelHolderFB {};
+uint32_t panelHolderDDI {};
+void *panelReplugPort {};
+volatile bool panelReplugHPDLow {};
+PanelReplug::Stage panelReplugStage {};
+uint32_t panelReplugPolls {};
+uint32_t panelReplugRecord[8] {};
+PanelReplug::Holder panelHolder() {
+	PanelReplug::Holder h {};
+	auto fb=reinterpret_cast<uint8_t *>(panelHolderFB);
+	if (!fb) return h;
+	h.present=true;h.ddi=panelHolderDDI;h.bootDisplay=fb[0x44DE];
+	h.paths=*reinterpret_cast<volatile uint32_t *>(fb+0x49E8);
+	return h;
+}
+} // namespace
+// The holder's port object, only when its identity matches the DDI.
+void *XE::panelReplugPortFor(uint32_t ddi) {
+	if (!callbackXE->tglInvokeHotplug || !callbackXE->orgTGLIsHPDLow || !callbackXE->tglPortByDDI) return nullptr;
+	auto port=static_cast<uint8_t *>(reinterpret_cast<void *(*)(uint32_t)>(callbackXE->tglPortByDDI)(ddi));
+	return port && *reinterpret_cast<uint32_t *>(port+0x120)==ddi ? port : nullptr;
+}
+// The donor's hot-plug handler, in the controller's work loop as its interrupt
+// handler runs it, with that handler's port mode for the DDI.
+void XE::panelReplugHotplug(void *controller,uint32_t ddi) {
+	auto service=OSDynamicCast(IOService,reinterpret_cast<OSObject *>(controller));
+	auto loop=service ? service->getWorkLoop() : nullptr;
+	if (!loop) return;
+	loop->runAction([](OSObject *target,void *arg,void *,void *,void *)->IOReturn {
+		const auto d=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+		reinterpret_cast<void (*)(void *,uint32_t,uint32_t)>(callbackXE->tglInvokeHotplug)(target,d,PanelReplug::nativeMode(d));
+		return kIOReturnSuccess;
+	},service,reinterpret_cast<void *>(static_cast<uintptr_t>(ddi)));
+}
+namespace {
+void panelReprobeAfter(uint32_t seconds) {
+	uint64_t deadline=0;clock_interval_to_deadline(seconds,NSEC_PER_SEC,&deadline);
+	thread_call_enter_delayed(panelReprobeCall,deadline);
+}
+void panelReplugPublish() {
+	panelReplugRecord[0]=static_cast<uint32_t>(panelReplugStage);panelReplugRecord[3]=panelReplugPolls;
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReplug",panelReplugRecord,sizeof(panelReplugRecord));
+}
+// Part 1 step; returns true when the sequence continues later.
+bool panelReplugStep(uint8_t *controller,uint32_t panelPaths) {
+	using namespace PanelReplug;
+	const auto holder=panelHolder();
+	const bool canReplug=controller &&
+		eligible(panelPaths,controller[0xE55],*reinterpret_cast<uint32_t *>(controller+0xD58),holder) &&
+		(panelReplugPort=XE::panelReplugPortFor(holder.ddi));
+	switch (next(panelReplugStage,canReplug,released(holder),panelReplugPolls)) {
+	case Action::Unplug:
+		panelReplugRecord[1]=holder.ddi;panelReplugRecord[2]=holder.paths;
+		panelReplugHPDLow=true;panelReplugStage=Stage::Unplugged;
+		XE::panelReplugHotplug(controller,holder.ddi);
+		panelReplugPublish();panelReprobeAfter(1);return true;
+	case Action::Wait:
+		++panelReplugPolls;panelReplugPublish();panelReprobeAfter(1);return true;
+	case Action::Replug:
+		panelReplugRecord[4]=holder.paths;panelReplugRecord[5]=holder.bootDisplay;
+		panelReplugHPDLow=false;panelReplugStage=Stage::Replugged;
+		XE::panelReplugHotplug(controller,panelHolderDDI);
+		panelReplugPublish();panelReprobeAfter(5);return true;
+	case Action::Probe:
+		if (panelReplugStage==Stage::Replugged && !panelReplugRecord[7]) {
+			panelReplugRecord[6]=holder.paths;panelReplugRecord[7]=panelPaths|0x80000000U;panelReplugPublish();
+		}
+		return false;
+	}
+	return false;
+}
 void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	auto fb=panelReprobeFB;
 	if (!fb) return;
+	auto controller=*reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(fb)+0x1D0);
 	const auto paths=*reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x49E8);
+	if (panelReplugStep(controller,paths)) return;
 	if (!paths) {
 		// The lid path. IOGraphics sends kConnectionProbe ('prob', value 1; the donor
 		// ignores any other value) to the built-in
@@ -19910,12 +20001,11 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	memcpy(record+2,panelReprobeState,sizeof(panelReprobeState));
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReprobe",record,sizeof(record));
 	if (!paths && panelReprobeAttempt<arrsize(panelReprobeDelays)) {
-		uint64_t deadline=0;
-		clock_interval_to_deadline(panelReprobeDelays[panelReprobeAttempt]-panelReprobeDelays[panelReprobeAttempt-1],NSEC_PER_SEC,&deadline);
-		thread_call_enter_delayed(panelReprobeCall,deadline);
+		panelReprobeAfter(panelReprobeDelays[panelReprobeAttempt]-panelReprobeDelays[panelReprobeAttempt-1]);
 		return;
 	}
 	panelReprobeFB=nullptr;fb->release();
+	if (panelHolderFB) {panelHolderFB->release();panelHolderFB=nullptr;}
 }
 // VoodooI2CHID (2.9.1) reads IOFBTransform on every touch report, without a null
 // check, from the framebuffer of the first registered IODisplay (HDMI when booted
@@ -19929,8 +20019,16 @@ void panelDefaultTransform(void *object) {
 	if (!service->getProperty("IOFBTransform")) service->setProperty("IOFBTransform",0ULL,64);
 }
 void panelReprobeSchedule(void *object,uint32_t ddi,bool allocated) {
-	if (allocated || ddi!=0 || !object || panelReprobeFB || panelReprobeAttempt) return;
+	if (!object) return;
 	auto fb=static_cast<uint8_t *>(object);
+	if (allocated) {
+		// Part 1: remember the external framebuffer that adopted the boot display.
+		if (ddi && fb[0x44DE] && *reinterpret_cast<uint32_t *>(fb+0x1DC)!=0 && !panelHolderFB && !panelReprobeAttempt) {
+			panelHolderFB=static_cast<IOService *>(object);panelHolderFB->retain();panelHolderDDI=ddi;
+		}
+		return;
+	}
+	if (ddi!=0 || panelReprobeFB || panelReprobeAttempt) return;
 	auto controller=*reinterpret_cast<uint8_t **>(fb+0x1D0);
 	// Exactly the conflict: framebuffer 0, not the boot display, fixed-panel
 	// controller, and the firmware boot display holding pipe 0.
@@ -19940,9 +20038,14 @@ void panelReprobeSchedule(void *object,uint32_t ddi,bool allocated) {
 	if (!panelReprobeCall) return;
 	auto service=static_cast<IOService *>(object);
 	service->retain();panelReprobeFB=service;
-	uint64_t deadline=0;clock_interval_to_deadline(panelReprobeDelays[0],NSEC_PER_SEC,&deadline);
-	thread_call_enter_delayed(panelReprobeCall,deadline);
+	panelReprobeAfter(panelReprobeDelays[0]);
 }
+}
+
+// Part 1: report HPD low for the replugged port while its native disconnect runs.
+bool XE::wrapTGLIsHPDLow(void *port) {
+	if (panelReplugHPDLow && port && port==panelReplugPort) return true;
+	return FunctionCast(wrapTGLIsHPDLow,callbackXE->orgTGLIsHPDLow)(port);
 }
 
 bool XE::wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t stream) {
