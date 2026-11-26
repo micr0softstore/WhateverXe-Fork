@@ -19935,7 +19935,7 @@ void panelReplugPublish() {
 bool panelReplugStep(uint8_t *controller,uint32_t panelPaths) {
 	using namespace PanelReplug;
 	const auto holder=panelHolder();
-	const bool canReplug=controller && replugDue(panelReplugs,panelElapsed) &&
+	const bool canReplug=controller && replugDue(panelReplugs) &&
 		eligible(panelPaths,controller[0xE55],*reinterpret_cast<uint32_t *>(controller+0xD58),holder) &&
 		(panelReplugPort=XE::panelReplugPortFor(holder.ddi));
 	switch (next(panelReplugStage,canReplug,released(holder),panelReplugPolls)) {

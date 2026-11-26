@@ -57,7 +57,7 @@ constexpr bool released(const Holder &h) {return !h.bootDisplay && !h.paths;}
 
 enum class Stage : uint32_t {Idle,Unplugged,Replugged};
 enum class Action : uint32_t {Probe,Unplug,Wait,Replug};
-constexpr uint32_t MaxPolls=10; // one-second polls for the native disconnect
+constexpr uint32_t MaxPolls=4; // one-second polls for the native disconnect (it takes <1 s)
 // Next step. Idle or Replugged: unplug if a replug is due, else probe the
 // panel. Unplugged: replug once released or after MaxPolls (HPD is never left
 // low).
@@ -66,15 +66,16 @@ constexpr Action next(Stage stage,bool canReplug,bool freed,uint32_t polls) {
 		canReplug ? Action::Unplug : Action::Probe;
 }
 
-// Timing, in seconds after framebuffer 0's failed allocation. The first replug
-// runs as soon as the framebuffers have started. If the holder is not released
-// then (before the desktop is up), one more replug runs from LateReplug on.
-// Panel probes follow each replug and run at the checkpoints until it has a path.
-constexpr uint32_t EarlyDelay=3,LateReplug=30,MaxReplugs=2,MaxProbes=5;
+// Timing, in seconds after framebuffer 0's failed allocation. That failure is
+// part of WindowServer's first display setup; a disconnect during that setup
+// is reported but the adopted path is not released (observed: released only
+// once the setup finished). Start after it, and after a replug that did not
+// release the holder retry at the next step (5 s later), at most MaxReplugs
+// times. Panel probes follow each replug and run at the checkpoints until it
+// has a path.
+constexpr uint32_t EarlyDelay=8,MaxReplugs=4,MaxProbes=5;
 constexpr uint32_t Checkpoints[]={30,60,120};
-constexpr bool replugDue(uint32_t replugs,uint32_t elapsed) {
-	return replugs==0 || (replugs<MaxReplugs && elapsed>=LateReplug);
-}
+constexpr bool replugDue(uint32_t replugs) {return replugs<MaxReplugs;}
 // The next checkpoint after elapsed, or 0 when none remains.
 constexpr uint32_t nextCheckpoint(uint32_t elapsed) {
 	for (auto at : Checkpoints) if (at>elapsed) return at;

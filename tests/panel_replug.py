@@ -136,8 +136,8 @@ int main(int argc,char **argv){
  for(uint32_t p=0;p<MaxPolls;++p)assert(next(Stage::Unplugged,false,false,p)==Action::Wait);
  assert(next(Stage::Unplugged,false,false,MaxPolls)==Action::Replug && next(Stage::Unplugged,false,true,0)==Action::Replug);
  assert(next(Stage::Replugged,true,false,0)==Action::Unplug && next(Stage::Replugged,false,true,0)==Action::Probe);
- static_assert(EarlyDelay<LateReplug && replugDue(0,EarlyDelay) && !replugDue(1,LateReplug-1) && replugDue(1,LateReplug));
- static_assert(!replugDue(MaxReplugs,1000) && MaxReplugs==2);
+ static_assert(replugDue(0) && replugDue(MaxReplugs-1) && !replugDue(MaxReplugs) && MaxReplugs==4 && MaxPolls==4);
+ static_assert(EarlyDelay<Checkpoints[0]);
  static_assert(nextCheckpoint(0)==30 && nextCheckpoint(19)==30 && nextCheckpoint(30)==60 && nextCheckpoint(60)==120 && !nextCheckpoint(120));
 
  // Production installer on a synthetic image (or the real driver).
@@ -175,20 +175,18 @@ int main(int argc,char **argv){
  assert(!panelReplugStep(controllerBytes,0) && panelReplugRecord[7]==0x80000000U);
  assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==2); // never a second replug
 
- // The donor never releases: HPD is restored after MaxPolls. No second replug
- // before LateReplug; one more from LateReplug on; never a third.
+ // The donor never releases: HPD is restored after MaxPolls each time, a holder
+ // still adopted after a replug is replugged at the next step, at most
+ // MaxReplugs times; then only the panel probe runs.
  reset(1);
- assert(panelReplugStep(controllerBytes,0));
- for(uint32_t p=0;p<MaxPolls;++p)assert(panelReplugStep(controllerBytes,0) && panelReplugHPDLow);
- assert(panelReplugStep(controllerBytes,0) && !panelReplugHPDLow && hotplugs.size()==2 && !hotplugs[1].lowAtCall);
- assert(!XE::wrapTGLIsHPDLow(ports[1]));
- assert(panelElapsed<LateReplug && panelReplugs==1);
- assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==2); // still adopted, too early: probe only
- panelElapsed=LateReplug;
- assert(panelReplugStep(controllerBytes,0) && hotplugs.size()==3 && hotplugs[2].lowAtCall && panelReplugs==2 && panelReplugPolls==0);
- for(uint32_t p=0;p<MaxPolls;++p)assert(panelReplugStep(controllerBytes,0) && panelReplugHPDLow);
- assert(panelReplugStep(controllerBytes,0) && !panelReplugHPDLow && hotplugs.size()==4 && !hotplugs[3].lowAtCall);
- assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==4); // never a third
+ for(uint32_t n=0;n<MaxReplugs;++n){
+  assert(panelReplugStep(controllerBytes,0) && panelReplugHPDLow && panelReplugs==n+1 && panelReplugPolls==0);
+  assert(hotplugs.size()==2*n+1 && hotplugs.back().lowAtCall && !hotplugs.back().otherLow);
+  for(uint32_t p=0;p<MaxPolls;++p)assert(panelReplugStep(controllerBytes,0) && panelReplugHPDLow);
+  assert(panelReplugStep(controllerBytes,0) && !panelReplugHPDLow && hotplugs.size()==2*n+2 && !hotplugs.back().lowAtCall);
+  assert(!XE::wrapTGLIsHPDLow(ports[1]) && timers.back()==5);
+ }
+ assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==2*MaxReplugs && !panelReplugHPDLow); // bounded
 
  // Counterexamples go straight to the panel probe without touching HPD.
  auto probeOnly=[&](void(*mutate)(),uint32_t panelPaths){reset(1);mutate();
