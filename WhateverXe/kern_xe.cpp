@@ -90,6 +90,7 @@
 #include "kern_tgl_noccs.hpp"
 #include "kern_gpu_journal.hpp"
 #include "kern_panel_replug.hpp"
+#include "kern_display_snapshot.hpp"
 #include <Headers/kern_nvram.hpp>
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
@@ -20045,9 +20046,61 @@ void panelReprobeSchedule(void *object,uint32_t ddi,bool allocated) {
 }
 
 // Part 1: report HPD low for the replugged port while its native disconnect runs.
+#ifdef DEBUG
+// Temporary diagnostic (kern_display_snapshot.hpp): display register snapshots
+// 2, 6 and 15 s after an external port's HPD is read (a hot-plug), kept in
+// WEXDisplaySnap0..7, and WEXDisplaySnapLatest refreshed every 15 s. Read only.
+namespace {
+thread_call_t displaySnapCall {};
+DisplaySnapshot::Record displaySnapRecord {};
+volatile uint32_t displaySnapTrigger {},displaySnapStep {3};
+uint32_t displaySnapSequence {},displaySnapSlot {};
+constexpr uint32_t displaySnapDelays[]={2,4,9};
+void displaySnapArm(uint32_t seconds) {
+	uint64_t deadline=0;clock_interval_to_deadline(seconds,NSEC_PER_SEC,&deadline);
+	thread_call_enter_delayed(displaySnapCall,deadline);
+}
+void displaySnapFired(thread_call_param_t,thread_call_param_t) {
+	using namespace DisplaySnapshot;
+	const uint32_t step=displaySnapStep;
+	auto map=display13FBPower.map;
+	if (map && map->getVirtualAddress() && map->getLength()==0x1000000) {
+		auto &r=displaySnapRecord;const auto base=map->getVirtualAddress();
+		clock_sec_t seconds=0;clock_usec_t micro=0;clock_get_system_microtime(&seconds,&micro);
+		r.magic=Magic;r.seconds=static_cast<uint32_t>(seconds);
+		r.trigger=(displaySnapTrigger&0xFFFF)|((step<3 ? step : 0xFF)<<16);r.sequence=++displaySnapSequence;
+		capture([&](uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(base+reg);},r);
+		auto root=IORegistryEntry::getRegistryRoot();
+		root->setProperty("WEXDisplaySnapLatest",&r,sizeof(r));
+		if (step<3) {
+			char key[32];snprintf(key,sizeof(key),"WEXDisplaySnap%u",displaySnapSlot++%8);
+			root->setProperty(key,&r,sizeof(r));
+		}
+	}
+	if (step<3) {displaySnapStep=step+1;displaySnapArm(step+1<3 ? displaySnapDelays[step+1] : 15);}
+	else displaySnapArm(15);
+}
+void displaySnapHotplug(void *port,bool low) {
+	if (!port) return;
+	const auto ddi=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(port)+0x120);
+	if (!ddi || ddi>=9) return;
+	if (!displaySnapCall) {
+		auto call=thread_call_allocate(displaySnapFired,nullptr);
+		if (!call || !__sync_bool_compare_and_swap(&displaySnapCall,nullptr,call)) {if (call) thread_call_free(call);return;}
+	}
+	if (displaySnapStep<3) return; // a sequence is running; do not postpone it
+	displaySnapTrigger=ddi|(low ? 0x100 : 0);displaySnapStep=0;displaySnapArm(displaySnapDelays[0]);
+}
+}
+#endif
+
 bool XE::wrapTGLIsHPDLow(void *port) {
 	if (panelReplugHPDLow && port && port==panelReplugPort) return true;
-	return FunctionCast(wrapTGLIsHPDLow,callbackXE->orgTGLIsHPDLow)(port);
+	const bool low=FunctionCast(wrapTGLIsHPDLow,callbackXE->orgTGLIsHPDLow)(port);
+#ifdef DEBUG
+	displaySnapHotplug(port,low);
+#endif
+	return low;
 }
 
 bool XE::wrapTGLAllocatePathResources(void *fb, uint32_t portIndex, uint32_t stream) {
