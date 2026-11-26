@@ -19873,16 +19873,18 @@ void XE::tglObserveConfig(void *controller, void *request, void *output, bool te
 // display adopted boot pipe 0, the only pipe the panel can use; replug it natively
 // so that it moves to another pipe. Part 2: replay the lid-open connection probe
 // on framebuffer 0 until it owns a display path (a lid close/open re-probes the
-// built-in connection and commits resources with the panel included).
-// Opt-out: -wex-no-panel-reprobe (both parts). WEXPanelReplug: {stage, DDI, holder
+// built-in connection and commits resources with the panel included). Both start
+// seconds after the failure; timing in kern_panel_replug.hpp.
+// Opt-out: -wex-no-panel-reprobe (both parts). WEXPanelReplug: {stage|replugs<<8|
+// elapsed seconds<<16, DDI, holder
 // paths before, polls, holder paths and boot flag at release, holder and panel
 // paths at the first probe}. WEXPanelReprobe: {probes, path count after last, then
 // per attempt the probed donor fields before/after and the result}.
 namespace {
-constexpr uint32_t panelReprobeDelays[] {30,60,120}; // seconds after the failure
 thread_call_t panelReprobeCall {};
 IOService *panelReprobeFB {};
-uint32_t panelReprobeState[3][7] {};
+uint32_t panelReprobeState[PanelReplug::MaxProbes][7] {};
+uint32_t panelElapsed {}; // seconds since the failure, by the scheduled delays
 uint32_t panelReprobeAttempt {};
 // Part 1 state. panelHolderFB: the external framebuffer that adopted boot pipe 0.
 IOService *panelHolderFB {};
@@ -19890,7 +19892,7 @@ uint32_t panelHolderDDI {};
 void *panelReplugPort {};
 volatile bool panelReplugHPDLow {};
 PanelReplug::Stage panelReplugStage {};
-uint32_t panelReplugPolls {};
+uint32_t panelReplugPolls {},panelReplugs {};
 uint32_t panelReplugRecord[8] {};
 PanelReplug::Holder panelHolder() {
 	PanelReplug::Holder h {};
@@ -19921,22 +19923,24 @@ void XE::panelReplugHotplug(void *controller,uint32_t ddi) {
 }
 namespace {
 void panelReprobeAfter(uint32_t seconds) {
+	panelElapsed+=seconds;
 	uint64_t deadline=0;clock_interval_to_deadline(seconds,NSEC_PER_SEC,&deadline);
 	thread_call_enter_delayed(panelReprobeCall,deadline);
 }
 void panelReplugPublish() {
-	panelReplugRecord[0]=static_cast<uint32_t>(panelReplugStage);panelReplugRecord[3]=panelReplugPolls;
+	panelReplugRecord[0]=static_cast<uint32_t>(panelReplugStage)|(panelReplugs<<8)|(panelElapsed<<16);panelReplugRecord[3]=panelReplugPolls;
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReplug",panelReplugRecord,sizeof(panelReplugRecord));
 }
 // Part 1 step; returns true when the sequence continues later.
 bool panelReplugStep(uint8_t *controller,uint32_t panelPaths) {
 	using namespace PanelReplug;
 	const auto holder=panelHolder();
-	const bool canReplug=controller &&
+	const bool canReplug=controller && replugDue(panelReplugs,panelElapsed) &&
 		eligible(panelPaths,controller[0xE55],*reinterpret_cast<uint32_t *>(controller+0xD58),holder) &&
 		(panelReplugPort=XE::panelReplugPortFor(holder.ddi));
 	switch (next(panelReplugStage,canReplug,released(holder),panelReplugPolls)) {
 	case Action::Unplug:
+		++panelReplugs;panelReplugPolls=0;panelReplugRecord[7]=0;
 		panelReplugRecord[1]=holder.ddi;panelReplugRecord[2]=holder.paths;
 		panelReplugHPDLow=true;panelReplugStage=Stage::Unplugged;
 		XE::panelReplugHotplug(controller,holder.ddi);
@@ -19985,7 +19989,7 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 				out[1]=controller ? (controller[0xE54]|(controller[0xE55]<<8)|(controller[0xE56]<<16)) : UINT32_MAX;
 				out[2]=controller ? *reinterpret_cast<uint32_t *>(controller+0xD5C) : UINT32_MAX;
 			};
-			auto record=panelReprobeState[panelReprobeAttempt<3 ? panelReprobeAttempt : 2];
+			auto record=panelReprobeState[panelReprobeAttempt<PanelReplug::MaxProbes ? panelReprobeAttempt : PanelReplug::MaxProbes-1];
 			snap(record);
 			IOReturn result=kIOReturnUnsupported;
 			if (controller && controller[0xE56]) {
@@ -20000,10 +20004,8 @@ void panelReprobeFired(thread_call_param_t,thread_call_param_t) {
 	uint32_t record[2+sizeof(panelReprobeState)/4] {panelReprobeAttempt,paths};
 	memcpy(record+2,panelReprobeState,sizeof(panelReprobeState));
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReprobe",record,sizeof(record));
-	if (!paths && panelReprobeAttempt<arrsize(panelReprobeDelays)) {
-		panelReprobeAfter(panelReprobeDelays[panelReprobeAttempt]-panelReprobeDelays[panelReprobeAttempt-1]);
-		return;
-	}
+	if (!paths && panelReprobeAttempt<PanelReplug::MaxProbes)
+		if (const auto at=PanelReplug::nextCheckpoint(panelElapsed)) {panelReprobeAfter(at-panelElapsed);return;}
 	panelReprobeFB=nullptr;fb->release();
 	if (panelHolderFB) {panelHolderFB->release();panelHolderFB=nullptr;}
 }
@@ -20038,7 +20040,7 @@ void panelReprobeSchedule(void *object,uint32_t ddi,bool allocated) {
 	if (!panelReprobeCall) return;
 	auto service=static_cast<IOService *>(object);
 	service->retain();panelReprobeFB=service;
-	panelReprobeAfter(panelReprobeDelays[0]);
+	panelReprobeAfter(PanelReplug::EarlyDelay);
 }
 }
 

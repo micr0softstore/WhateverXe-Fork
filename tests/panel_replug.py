@@ -89,7 +89,8 @@ uint32_t panelHolderDDI {};
 void *panelReplugPort {};
 volatile bool panelReplugHPDLow {};
 PanelReplug::Stage panelReplugStage {};
-uint32_t panelReplugPolls {};
+uint32_t panelReplugPolls {},panelReplugs {};
+uint32_t panelElapsed {};
 uint32_t panelReplugRecord[8] {};
 // Kernel boundaries: the hot-plug handler call, the next timer, publication.
 struct Call {uint32_t ddi;bool lowAtCall;bool otherLow;};
@@ -100,7 +101,7 @@ void XE::panelReplugHotplug(void *controller,uint32_t ddi){
  hotplugs.push_back({ddi,XE::wrapTGLIsHPDLow(portByDDI(ddi)),
   XE::wrapTGLIsHPDLow(portByDDI(0))||XE::wrapTGLIsHPDLow(portByDDI(2))});
 }
-void panelReprobeAfter(uint32_t seconds){timers.push_back(seconds);}
+void panelReprobeAfter(uint32_t seconds){timers.push_back(seconds);panelElapsed+=seconds;}
 void panelReplugPublish(){++published;}
 HOLDER
 PORTFOR
@@ -114,7 +115,8 @@ void reset(uint32_t holderDDI){
  holderFB[0x44DE]=1;uint32_t one=1;memcpy(holderFB+0x49E8,&one,4);
  controllerBytes[0xE55]=1;uint32_t pipe=0;memcpy(controllerBytes+0xD58,&pipe,4);
  panelHolderFB=reinterpret_cast<IOService*>(holderFB);panelHolderDDI=holderDDI;
- panelReplugPort=nullptr;panelReplugHPDLow=false;panelReplugStage={};panelReplugPolls=0;
+ panelReplugPort=nullptr;panelReplugHPDLow=false;panelReplugStage={};panelReplugPolls=0;panelReplugs=0;
+ panelElapsed=PanelReplug::EarlyDelay; // the first fire
  memset(panelReplugRecord,0,sizeof(panelReplugRecord));
  hotplugs.clear();timers.clear();published=0;
 }
@@ -133,7 +135,10 @@ int main(int argc,char **argv){
  assert(next(Stage::Idle,true,false,0)==Action::Unplug && next(Stage::Idle,false,true,0)==Action::Probe);
  for(uint32_t p=0;p<MaxPolls;++p)assert(next(Stage::Unplugged,false,false,p)==Action::Wait);
  assert(next(Stage::Unplugged,false,false,MaxPolls)==Action::Replug && next(Stage::Unplugged,false,true,0)==Action::Replug);
- assert(next(Stage::Replugged,true,false,0)==Action::Probe);
+ assert(next(Stage::Replugged,true,false,0)==Action::Unplug && next(Stage::Replugged,false,true,0)==Action::Probe);
+ static_assert(EarlyDelay<LateReplug && replugDue(0,EarlyDelay) && !replugDue(1,LateReplug-1) && replugDue(1,LateReplug));
+ static_assert(!replugDue(MaxReplugs,1000) && MaxReplugs==2);
+ static_assert(nextCheckpoint(0)==30 && nextCheckpoint(19)==30 && nextCheckpoint(30)==60 && nextCheckpoint(60)==120 && !nextCheckpoint(120));
 
  // Production installer on a synthetic image (or the real driver).
  std::vector<uint8_t> image(MinimumImage+0x100);
@@ -170,12 +175,20 @@ int main(int argc,char **argv){
  assert(!panelReplugStep(controllerBytes,0) && panelReplugRecord[7]==0x80000000U);
  assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==2); // never a second replug
 
- // The donor never releases: HPD is restored after MaxPolls.
+ // The donor never releases: HPD is restored after MaxPolls. No second replug
+ // before LateReplug; one more from LateReplug on; never a third.
  reset(1);
  assert(panelReplugStep(controllerBytes,0));
  for(uint32_t p=0;p<MaxPolls;++p)assert(panelReplugStep(controllerBytes,0) && panelReplugHPDLow);
  assert(panelReplugStep(controllerBytes,0) && !panelReplugHPDLow && hotplugs.size()==2 && !hotplugs[1].lowAtCall);
  assert(!XE::wrapTGLIsHPDLow(ports[1]));
+ assert(panelElapsed<LateReplug && panelReplugs==1);
+ assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==2); // still adopted, too early: probe only
+ panelElapsed=LateReplug;
+ assert(panelReplugStep(controllerBytes,0) && hotplugs.size()==3 && hotplugs[2].lowAtCall && panelReplugs==2 && panelReplugPolls==0);
+ for(uint32_t p=0;p<MaxPolls;++p)assert(panelReplugStep(controllerBytes,0) && panelReplugHPDLow);
+ assert(panelReplugStep(controllerBytes,0) && !panelReplugHPDLow && hotplugs.size()==4 && !hotplugs[3].lowAtCall);
+ assert(!panelReplugStep(controllerBytes,0) && hotplugs.size()==4); // never a third
 
  // Counterexamples go straight to the panel probe without touching HPD.
  auto probeOnly=[&](void(*mutate)(),uint32_t panelPaths){reset(1);mutate();
