@@ -7758,7 +7758,7 @@ static uint32_t hdmiDepthTiming[7] {};
 int XE::wrapHDMIValidateTiming(IOService *fb,void *description,unsigned long long size) {
  using namespace HDMIDepth;
  ++hdmiDepthTiming[0];
- if(description && size>=TimingBits+6) { // through dynamicRange (+0x8E)
+ if(description && size>=TimingBits+6) { // through dynamicRange (desc+0xC2)
   auto bytes=static_cast<uint8_t *>(description);
   uint16_t encoding=0,bits=0,colorimetry=0,range=0;
   memcpy(&encoding,bytes+TimingEncoding,2);memcpy(&bits,bytes+TimingBits,2);

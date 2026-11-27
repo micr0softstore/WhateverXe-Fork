@@ -16,8 +16,8 @@ setAttributeForConnection: on an HDMI connection a '\0dpd' depth above 8 bits
 reaches the donor as 8 bits (other bits kept), and validateDetailedTiming: the
 validated descriptions carry capability masks (observed encoding 5 = RGB|YCbCr
 4:2:2; rejecting them removed every HDMI mode). On an HDMI connection they are
-narrowed in place before the donor: encoding (+0x88) to RGB when any is set,
-depth (+0x8A) to at most 8 bits (8 bits when only deeper ones were set). Every
+narrowed in place before the donor: encoding (desc+0xBC, V2 +0x88) to RGB when
+any is set, depth (desc+0xBE, V2 +0x8A) to at most 8 bits (8 bits when only deeper ones were set). Every
 description still reaches the donor; colorimetry/range, non-HDMI connections and
 short descriptions are untouched.
 getAttributeForConnection is never
@@ -123,7 +123,7 @@ uintptr_t setSeen;uint32_t setAttr;
 int nativeSet(IOService*,int,uint32_t a,uintptr_t v){setAttr=a;setSeen=v;return 0;}
 unsigned timingCalls;uint16_t seenEnc,seenBits,seenCol,seenRange;
 int nativeTiming(IOService*,void *d,unsigned long long){++timingCalls;
- if(d){auto b=(uint8_t*)d;memcpy(&seenEnc,b+0x88,2);memcpy(&seenBits,b+0x8A,2);memcpy(&seenCol,b+0x8C,2);memcpy(&seenRange,b+0x8E,2);}return 0;}
+ if(d){auto b=(uint8_t*)d;memcpy(&seenEnc,b+0xBC,2);memcpy(&seenBits,b+0xBE,2);memcpy(&seenCol,b+0xC0,2);memcpy(&seenRange,b+0xC2,2);}return 0;}
 
 // Donor model: the original copies the configuration it receives.
 uint8_t seen[HDMIDepth::ConfigBytes];unsigned calls;void *seenPort;
@@ -141,12 +141,19 @@ int main(int argc,char **argv){
  // Installer.
  static_assert(clampDepth(4)==2 && clampDepth(8)==2 && clampDepth(0x20)==2 && clampDepth(2)==2 && clampDepth(1)==1 && clampDepth(0)==0);
  static_assert(clampDepth(0x104)==0x102 && clampDepth(0x102)==0x102);
+ static_assert(TimingEncoding==0xBC && TimingBits==0xBE);
  static_assert(clampSupported(6)==2 && clampSupported(0x16)==2 && clampSupported(3)==3 && clampSupported(4)==2 && clampSupported(0x103)==0x103);
  static_assert(ControllerDepth==0x00647064 && ControllerDepthsSupported==0x00677263);
  // Installer.
  std::vector<uint8_t> image(setAttribute.offset+0x1000);
  if(argc>1){std::ifstream f(argv[1],std::ios::binary);image.assign(std::istreambuf_iterator<char>(f),{});
-  for(const auto *e:{&entry,&setAttribute,&validateTiming})assert(!memcmp(image.data()+e->offset,e->prefix,sizeof(e->prefix)));}
+  for(const auto *e:{&entry,&setAttribute,&validateTiming})assert(!memcmp(image.data()+e->offset,e->prefix,sizeof(e->prefix)));
+  // Description layout, from the native copy into its local V2 (0x30279):
+  // movzwl desc+0xBC -> V2+0x88 (encoding), movzwl desc+0xBE -> V2+0x8A (depth).
+  const uint8_t copy[]={0x41,0x0f,0xb7,0x85,0xbc,0x00,0x00,0x00,0x66,0x89,0x83,0x88,0x00,0x00,0x00,
+                        0x41,0x0f,0xb7,0x85,0xbe,0x00,0x00,0x00,0x66,0x89,0x83,0x8a,0x00,0x00,0x00};
+  assert(!memcmp(image.data()+0x30279,copy,sizeof(copy)));
+  assert(copy[4]==TimingEncoding && copy[11]==TimingEncoding-TimingV2 && copy[19]==TimingBits && copy[26]==TimingBits-TimingV2);}
  else for(const auto *e:{&entry,&setAttribute,&validateTiming})memcpy(image.data()+e->offset,e->prefix,sizeof(e->prefix));
  auto *root=IORegistryEntry::getRegistryRoot();
  auto install=[&](std::vector<uint8_t> b,KernelPatcher &p,bool d13=true,bool attrs=true){XE x;x.display13FramebufferRequested=d13;root->ready=-1;
@@ -206,10 +213,11 @@ int main(int argc,char **argv){
  struct Case {uint16_t enc,bits,encOut,bitsOut;};
  const Case hdmiCases[]={{5,0,1,0},{1,2,1,2},{0,0,0,0},{2,4,1,2},{7,6,1,2},{1,4,1,2},{15,0x3F,1,3},{0,1,0,1}};
  auto timing=[&](IOService *fb,uint16_t enc,uint16_t bits,unsigned long long size=0xCC){
-  std::vector<uint8_t> d(0xCC,0x5A);memcpy(d.data()+0x88,&enc,2);memcpy(d.data()+0x8A,&bits,2);
-  const uint16_t col=0x100,range=2;memcpy(d.data()+0x8C,&col,2);memcpy(d.data()+0x8E,&range,2);const auto before=d;timingCalls=0;
+  // The description holds the V2 timing at +0x34 (native copy: desc+0xBC -> V2+0x88).
+  std::vector<uint8_t> d(0xCC,0x5A);memcpy(d.data()+0xBC,&enc,2);memcpy(d.data()+0xBE,&bits,2);
+  const uint16_t col=0x100,range=2;memcpy(d.data()+0xC0,&col,2);memcpy(d.data()+0xC2,&range,2);const auto before=d;timingCalls=0;
   assert(XE::wrapHDMIValidateTiming(fb,d.data(),size)==0 && timingCalls==1);
-  for(size_t i=0;i<d.size();++i)if(i<0x88||i>=0x8C)assert(d[i]==before[i]); // only encoding/depth may change
+  for(size_t i=0;i<d.size();++i)if(i<0xBC||i>=0xC0)assert(d[i]==before[i]); // only encoding/depth; never V2 blanking (desc+0x88)
   return std::pair<uint16_t,uint16_t>{seenEnc,seenBits};};
  unsigned narrowed=0;
  for(const auto &k:hdmiCases){
@@ -221,7 +229,7 @@ int main(int argc,char **argv){
  assert(root->timing[5]==(0x100U|(2U<<16)));
  {auto o=timing(&panel,5,4);assert(o.first==5 && o.second==4 && root->timing[6]==1);}  // not HDMI: unchanged, counted
  {auto o=timing(nullptr,2,4);assert(o.first==2 && o.second==4 && root->timing[6]==2);}
- {auto o=timing(&tv,5,4,0x8F);assert(o.first==5 && o.second==4);}                        // short description: unchanged
+ {auto o=timing(&tv,5,4,0xC3);assert(o.first==5 && o.second==4);}                        // short description: unchanged
  timingCalls=0;assert(XE::wrapHDMIValidateTiming(&tv,nullptr,0xCC)==0 && timingCalls==1);
  puts(argc>1 ? "PASS HDMI depth: real donor entries, installer, TMDS link config and HDMI depth attributes clamped to 8 bits"
              : "PASS HDMI depth: installer (both backends, partial routes), link config and depth attributes clamped to 8 bits, others unchanged");

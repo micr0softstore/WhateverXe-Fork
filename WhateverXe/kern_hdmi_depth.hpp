@@ -53,9 +53,9 @@ constexpr uint64_t clampDepth(uint64_t v) {return v&DeepBits ? (v&~uint64_t(0xFF
 // Supported depths without the deep ones; 8 bits stays offered if any deep one was.
 constexpr uint64_t clampSupported(uint64_t m) {return m&DeepBits ? (m&~DeepBits)|Depth8 : m;}
 // The depth also arrives inside the mode: AppleGraphicsDevicePolicy offers each
-// HDMI mode in several IODetailedTimingInformationV2 variants (pixelEncoding at
-// +0x88, bitsPerColorComponent at +0x8A; the native validateDetailedTiming reads
-// these fields). Observed for the 4K30 TV: RGB 8-bit, RGB 10-bit and YCbCr 4:4:4
+// HDMI mode in several IODetailedTimingInformationV2 variants (pixelEncoding,
+// bitsPerColorComponent; the native validateDetailedTiming reads them, see the
+// description layout below). Observed for the 4K30 TV: RGB 8-bit, RGB 10-bit and YCbCr 4:4:4
 // 8/10-bit variants, and macOS chose YCbCr 4:4:4 10-bit with BT.2020
 // colorimetry (wrong colours or no picture: the donor clocks TMDS at the pixel
 // clock and does not convert to YCbCr). The descriptions validated here carry
@@ -65,7 +65,13 @@ constexpr uint64_t clampSupported(uint64_t m) {return m&DeepBits ? (m&~DeepBits)
 // accepts) and depth to at most 8 bits (8 bits when only deeper ones were set).
 static constexpr Entry validateTiming={"__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy",0x2ffca,
 	{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x48,0x89,0xd1,0x49}};
-constexpr size_t TimingEncoding=0x88,TimingBits=0x8A;
+// The validated description is not a bare IODetailedTimingInformationV2: the
+// native validateDetailedTiming copies desc+0x34.. into its local V2 (desc+0x7C ->
+// V2+0x48, desc+0xBC -> pixelEncoding +0x88, desc+0xBE -> bitsPerColorComponent
+// +0x8A, desc+0xC0 -> colorimetry +0x8C). An earlier revision used the V2 offsets
+// on the description and rewrote vertical blanking (V2+0x54) instead.
+constexpr size_t TimingV2=0x34,TimingEncoding=TimingV2+0x88,TimingBits=TimingV2+0x8A;
+static_assert(TimingEncoding==0xBC && TimingBits==0xBE,"description layout");
 constexpr uint16_t EncodingRGB444=1; // kIOPixelEncodingRGB444; 0 = unspecified
 constexpr uint16_t narrowEncoding(uint16_t encoding) {return encoding ? EncodingRGB444 : 0;}
 constexpr uint16_t narrowBits(uint16_t bits) {return bits&DeepBits ? uint16_t((bits&~DeepBits)|Depth8) : bits;}
