@@ -32,5 +32,28 @@ constexpr uint32_t clamp(uint32_t flags) {return flags&Bits10 ? (flags&~Bits10)|
 inline bool matches(const uint8_t *image,size_t size) {
 	return image && size>=MinimumImage && !memcmp(image+entry.offset,entry.prefix,sizeof(entry.prefix));
 }
+
+// The DisplayPort link config above does not reach HDMI ports (no setLinkConfig
+// call was observed for HDMI). WindowServer sets the controller colour depth
+// itself: setAttributeForConnection('\0dpd') stores it at fb+0x44EC, the
+// transcoder bpc; getAttributeForConnection('\0grc') reports the supported
+// depths. Observed with the 4K30 TV: 10 bpc with the PLL at the 297 MHz pixel
+// clock (garbled or no picture). For an HDMI connection report and accept
+// 8 bits per component only. IOGraphics component-bit codes: 1 six, 2 eight,
+// 4 ten, 8 twelve, 0x10 fourteen, 0x20 sixteen bits.
+static constexpr Entry setAttribute={"__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm",0x352d4,
+	{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18,0x48,0xff,0x05,0x9c,0x5b,0x0a,0x00}};
+static constexpr Entry getAttribute={"__ZN21AppleIntelFramebuffer25getAttributeForConnectionEijPm",0x34692,
+	{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x48,0xff,0x05,0xa9,0x65,0x0a,0x00,0x49,0x89,0xce}};
+constexpr uint32_t ControllerDepth=0x00647064,ControllerDepthsSupported=0x00677263; // '\0dpd', '\0grc'
+constexpr uint64_t Depth8=2,DeepBits=0xFC; // IOGraphics codes, not link-config flags
+// A depth request above 8 bits becomes 8 bits; other bits are kept.
+constexpr uint64_t clampDepth(uint64_t v) {return v&DeepBits ? (v&~uint64_t(0xFF))|Depth8 : v;}
+// Supported depths without the deep ones; 8 bits stays offered if any deep one was.
+constexpr uint64_t clampSupported(uint64_t m) {return m&DeepBits ? (m&~DeepBits)|Depth8 : m;}
+inline bool attributesMatch(const uint8_t *image,size_t size) {
+	return image && size>0x352d4+24 && !memcmp(image+setAttribute.offset,setAttribute.prefix,sizeof(setAttribute.prefix)) &&
+		!memcmp(image+getAttribute.offset,getAttribute.prefix,sizeof(getAttribute.prefix));
+}
 }
 #endif

@@ -7709,7 +7709,56 @@ bool XE::processHDMIDepth(KernelPatcher &patcher,size_t index,mach_vm_address_t 
  KernelPatcher::RouteRequest route(entry.symbol,wrapTGLSetLinkConfig,orgTGLSetLinkConfig);
  const bool routed=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
  if(!routed){orgTGLSetLinkConfig=0;return false;}
+ // Colour depth attributes (HDMI): only with the Display13 backend; the TGL
+ // backend routes getAttributeForConnection itself (processKextFull).
+ bool attributes=display13FramebufferRequested && attributesMatch(reinterpret_cast<const uint8_t *>(address),size);
+ const Entry *attributeEntries[]={&setAttribute,&getAttribute};
+ for(const auto *e:attributeEntries) {
+  const auto fn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,e->symbol,address,size) : 0;patcher.clearError();
+  attributes=attributes && fn==address+e->offset;
+ }
+ if(attributes) {
+  KernelPatcher::RouteRequest routes[]={{setAttribute.symbol,wrapHDMISetAttr,orgHDMISetAttr},{getAttribute.symbol,wrapHDMIGetAttr,orgHDMIGetAttr}};
+  attributes=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
+  if(!attributes)orgHDMISetAttr=orgHDMIGetAttr=0;
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthAttrReady",attributes);
  return true;
+}
+
+// The framebuffer's current display path drives a port WhateverXe wires as HDMI.
+bool XE::hdmiConnection(void *fb) const {
+ if(!fb)return false;
+ auto path=Display13FBMemory::singlePath<const uint8_t *>(fb);
+ auto port=path ? *reinterpret_cast<const uint8_t *const *>(path+0x3648) : nullptr;
+ auto config=port ? *reinterpret_cast<const uint32_t *const *>(port+0x548) : nullptr;
+ return config && config[0]<9 && *reinterpret_cast<const uint32_t *>(port+0x120)==config[0] && framebufferHDMIEligible(config);
+}
+
+// HDMI colour depth through the connection attributes (kern_hdmi_depth.hpp).
+// WEXHDMIDepthAttr: {depth sets, sets clamped, support queries, queries clamped,
+// last set in, last set out}.
+static uint32_t hdmiDepthAttr[6] {};
+static void hdmiDepthPublish() {IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthAttr",hdmiDepthAttr,sizeof(hdmiDepthAttr));}
+int XE::wrapHDMISetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t value) {
+ using namespace HDMIDepth;
+ if(attribute==ControllerDepth && callbackXE->hdmiConnection(fb)) {
+  const auto out=clampDepth(value);
+  ++hdmiDepthAttr[0];if(out!=value)++hdmiDepthAttr[1];
+  hdmiDepthAttr[4]=static_cast<uint32_t>(value);hdmiDepthAttr[5]=static_cast<uint32_t>(out);hdmiDepthPublish();
+  value=static_cast<uintptr_t>(out);
+ }
+ return FunctionCast(wrapHDMISetAttr,callbackXE->orgHDMISetAttr)(fb,connect,attribute,value);
+}
+int XE::wrapHDMIGetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t *value) {
+ using namespace HDMIDepth;
+ const auto r=FunctionCast(wrapHDMIGetAttr,callbackXE->orgHDMIGetAttr)(fb,connect,attribute,value);
+ if(!r && value && attribute==ControllerDepthsSupported && callbackXE->hdmiConnection(fb)) {
+  const auto out=clampSupported(*value);
+  ++hdmiDepthAttr[2];if(out!=*value) {++hdmiDepthAttr[3];*value=static_cast<uintptr_t>(out);}
+  hdmiDepthPublish();
+ }
+ return r;
 }
 
 // A TMDS port asks for 8 bits per component instead of 10 (kern_hdmi_depth.hpp).
@@ -10202,9 +10251,15 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 	// check against it, with the rate it was computed from. The current scaler
 	// state can differ from the one at that computation.
 	const auto adjustedPipe=adjust(c.controller,fb,path,true,nullptr);
-	const auto committedRate=Display13WM::lineTimeRate(c.pipe[pipe].lineTimes,c.pipe[pipe].lineTimeNext,
+	// Native partial modesets (hwUpdateUnderscan while leaving a mirror) can
+	// program a line time and later commit another without rewriting it. A
+	// programmed value that our recent native-equivalent computation produced
+	// for this pipe is the native outcome, not a fault; an unknown one still is.
+	const auto programmed=readout.read(0x45270+4*pipe);
+	auto lineRate=Display13WM::lineTimeRate(c.pipe[pipe].lineTimes,c.pipe[pipe].lineTimeNext,programmed);
+	if(!lineRate)lineRate=Display13WM::lineTimeRate(c.pipe[pipe].lineTimes,c.pipe[pipe].lineTimeNext,
 		Display13FBMemory::field<uint32_t>(path,0x1AC));
-	const auto pipePixel=committedRate ? committedRate : adjustedPipe;
+	const auto pipePixel=lineRate ? lineRate : adjustedPipe;
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}
