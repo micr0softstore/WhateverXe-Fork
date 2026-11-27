@@ -7750,25 +7750,30 @@ int XE::wrapHDMISetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t v
  }
  return FunctionCast(wrapHDMISetAttr,callbackXE->orgHDMISetAttr)(fb,connect,attribute,value);
 }
-// HDMI timing variants: RGB (or unspecified) at up to 8 bits only. WEXHDMIDepthTiming:
-// {validations, on HDMI, rejected, last HDMI encoding|bits<<16, deep variants seen
-// without an HDMI connection (no path yet)}.
-static uint32_t hdmiDepthTiming[5] {};
+// HDMI timing capability masks narrowed to RGB at up to 8 bits (in place).
+// WEXHDMIDepthTiming: {validations, on HDMI, narrowed, last HDMI encoding|bits<<16
+// before, after, last colorimetry|range<<16, deep/non-RGB masks seen without an
+// HDMI path}.
+static uint32_t hdmiDepthTiming[7] {};
 int XE::wrapHDMIValidateTiming(IOService *fb,void *description,unsigned long long size) {
  using namespace HDMIDepth;
  ++hdmiDepthTiming[0];
- if(description && size>=TimingBits+2) {
-  uint16_t encoding=0,bits=0;
-  memcpy(&encoding,static_cast<uint8_t *>(description)+TimingEncoding,2);memcpy(&bits,static_cast<uint8_t *>(description)+TimingBits,2);
-  const bool allowed=timingAllowed(encoding,bits);
+ if(description && size>=TimingBits+6) { // through dynamicRange (+0x8E)
+  auto bytes=static_cast<uint8_t *>(description);
+  uint16_t encoding=0,bits=0,colorimetry=0,range=0;
+  memcpy(&encoding,bytes+TimingEncoding,2);memcpy(&bits,bytes+TimingBits,2);
+  memcpy(&colorimetry,bytes+TimingBits+2,2);memcpy(&range,bytes+TimingBits+4,2);
+  const auto narrowedEncoding=narrowEncoding(encoding),narrowedBits=narrowBits(bits);
+  const bool changes=narrowedEncoding!=encoding || narrowedBits!=bits;
   if(callbackXE->hdmiConnection(fb)) {
-   ++hdmiDepthTiming[1];hdmiDepthTiming[3]=encoding|(uint32_t(bits)<<16);
-   if(!allowed) {
+   ++hdmiDepthTiming[1];
+   hdmiDepthTiming[3]=encoding|(uint32_t(bits)<<16);hdmiDepthTiming[4]=narrowedEncoding|(uint32_t(narrowedBits)<<16);
+   hdmiDepthTiming[5]=colorimetry|(uint32_t(range)<<16);
+   if(changes) {
     ++hdmiDepthTiming[2];
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthTiming",hdmiDepthTiming,sizeof(hdmiDepthTiming));
-    return kIOReturnUnsupportedMode;
+    memcpy(bytes+TimingEncoding,&narrowedEncoding,2);memcpy(bytes+TimingBits,&narrowedBits,2);
    }
-  } else if(!allowed)++hdmiDepthTiming[4];
+  } else if(changes)++hdmiDepthTiming[6];
   IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthTiming",hdmiDepthTiming,sizeof(hdmiDepthTiming));
  }
  return FunctionCast(wrapHDMIValidateTiming,callbackXE->orgHDMIValidateTiming)(fb,description,size);

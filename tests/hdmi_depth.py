@@ -13,11 +13,13 @@ an observed 4K30 TV showed garbled colour at 10 bpc with the PLL at pixel clock.
 HDMI ports get no setLinkConfig; WindowServer sets the depth through the
 connection attributes. With the Display13 backend the installer also routes
 setAttributeForConnection: on an HDMI connection a '\0dpd' depth above 8 bits
-reaches the donor as 8 bits (other bits kept), and validateDetailedTiming: on an
-HDMI connection a timing variant with a non-RGB encoding (+0x88) or more than 8
-bits per component (+0x8A) is rejected (kIOReturnUnsupportedMode) without reaching
-the donor, so the offered RGB 8-bit variant is chosen; RGB/unspecified at up to 8
-bits, non-HDMI connections and short descriptions reach it unchanged.
+reaches the donor as 8 bits (other bits kept), and validateDetailedTiming: the
+validated descriptions carry capability masks (observed encoding 5 = RGB|YCbCr
+4:2:2; rejecting them removed every HDMI mode). On an HDMI connection they are
+narrowed in place before the donor: encoding (+0x88) to RGB when any is set,
+depth (+0x8A) to at most 8 bits (8 bits when only deeper ones were set). Every
+description still reaches the donor; colorimetry/range, non-HDMI connections and
+short descriptions are untouched.
 getAttributeForConnection is never
 routed here: both backends route it, and the Display13 backend verifies its
 original entry after this installer (a second route left the framebuffer
@@ -77,9 +79,9 @@ struct OSObject {};struct IOService {};
 struct IORegistryEntry {
  unsigned sets=0,attrSets=0;uint32_t last[6] {},attr[6] {};int ready=-1;
  static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}
- uint32_t timing[5] {};
+ uint32_t timing[7] {};
  void setProperty(const char *k,const void *v,unsigned n){
-  if(!strcmp(k,"WEXHDMIDepthTiming")){assert(n==20);memcpy(timing,v,20);return;}
+  if(!strcmp(k,"WEXHDMIDepthTiming")){assert(n==28);memcpy(timing,v,28);return;}
   assert(n==24);
   if(!strcmp(k,"WEXHDMIDepth")){memcpy(last,v,24);++sets;}
   else {assert(!strcmp(k,"WEXHDMIDepthAttr"));memcpy(attr,v,24);++attrSets;}
@@ -119,7 +121,9 @@ ATTRS
 // Donor attribute model.
 uintptr_t setSeen;uint32_t setAttr;
 int nativeSet(IOService*,int,uint32_t a,uintptr_t v){setAttr=a;setSeen=v;return 0;}
-unsigned timingCalls;int nativeTiming(IOService*,void*,unsigned long long){++timingCalls;return 0;}
+unsigned timingCalls;uint16_t seenEnc,seenBits,seenCol,seenRange;
+int nativeTiming(IOService*,void *d,unsigned long long){++timingCalls;
+ if(d){auto b=(uint8_t*)d;memcpy(&seenEnc,b+0x88,2);memcpy(&seenBits,b+0x8A,2);memcpy(&seenCol,b+0x8C,2);memcpy(&seenRange,b+0x8E,2);}return 0;}
 
 // Donor model: the original copies the configuration it receives.
 uint8_t seen[HDMIDepth::ConfigBytes];unsigned calls;void *seenPort;
@@ -197,16 +201,27 @@ int main(int argc,char **argv){
  XE::hdmiDepthSupported(&tv,ControllerDepthsSupported,0,nullptr);
  x.orgHDMISetAttr=0;assert(get(&tv,ControllerDepthsSupported,6,0)==6); // opt-out/no route: no clamp
  x.orgHDMISetAttr=reinterpret_cast<uintptr_t>(nativeSet);
- // Timing variants: independent table of the TV's offered 4K variants.
+ // Timing capability masks, narrowed in place (independent expectations).
  x.orgHDMIValidateTiming=reinterpret_cast<uintptr_t>(nativeTiming);
+ struct Case {uint16_t enc,bits,encOut,bitsOut;};
+ const Case hdmiCases[]={{5,0,1,0},{1,2,1,2},{0,0,0,0},{2,4,1,2},{7,6,1,2},{1,4,1,2},{15,0x3F,1,3},{0,1,0,1}};
  auto timing=[&](IOService *fb,uint16_t enc,uint16_t bits,unsigned long long size=0xCC){
-  std::vector<uint8_t> d(0xCC,0x5A);memcpy(d.data()+0x88,&enc,2);memcpy(d.data()+0x8A,&bits,2);timingCalls=0;
-  const int r=XE::wrapHDMIValidateTiming(fb,d.data(),size);assert(r==0 ? timingCalls==1 : (r==kIOReturnUnsupportedMode && !timingCalls));return r;};
- assert(timing(&tv,1,2)==0 && timing(&tv,0,0)==0 && timing(&tv,1,1)==0 && timing(&tv,0,2)==0);   // RGB/unspecified, <=8 bits
- assert(timing(&tv,1,4)!=0 && timing(&tv,2,2)!=0 && timing(&tv,2,4)!=0 && timing(&tv,4,2)!=0 && timing(&tv,8,2)!=0 && timing(&tv,1,8)!=0);
- assert(root->timing[2]==6 && root->timing[1]==10 && root->timing[3]==(1U|(8U<<16)));
- assert(timing(&panel,2,4)==0 && timing(nullptr,2,4)==0 && root->timing[4]==2);  // not HDMI: unchanged, counted
- assert(timing(&tv,2,4,0x8B)==0);                                                  // short description: unchanged
+  std::vector<uint8_t> d(0xCC,0x5A);memcpy(d.data()+0x88,&enc,2);memcpy(d.data()+0x8A,&bits,2);
+  const uint16_t col=0x100,range=2;memcpy(d.data()+0x8C,&col,2);memcpy(d.data()+0x8E,&range,2);const auto before=d;timingCalls=0;
+  assert(XE::wrapHDMIValidateTiming(fb,d.data(),size)==0 && timingCalls==1);
+  for(size_t i=0;i<d.size();++i)if(i<0x88||i>=0x8C)assert(d[i]==before[i]); // only encoding/depth may change
+  return std::pair<uint16_t,uint16_t>{seenEnc,seenBits};};
+ unsigned narrowed=0;
+ for(const auto &k:hdmiCases){
+  const auto out=timing(&tv,k.enc,k.bits);
+  assert(out.first==k.encOut && out.second==k.bitsOut && seenCol==0x100 && seenRange==2);
+  if(k.enc!=k.encOut||k.bits!=k.bitsOut)++narrowed;
+ }
+ assert(root->timing[1]==arrsize(hdmiCases) && root->timing[2]==narrowed && root->timing[3]==(0U|(1U<<16)) && root->timing[4]==(0U|(1U<<16)));
+ assert(root->timing[5]==(0x100U|(2U<<16)));
+ {auto o=timing(&panel,5,4);assert(o.first==5 && o.second==4 && root->timing[6]==1);}  // not HDMI: unchanged, counted
+ {auto o=timing(nullptr,2,4);assert(o.first==2 && o.second==4 && root->timing[6]==2);}
+ {auto o=timing(&tv,5,4,0x8F);assert(o.first==5 && o.second==4);}                        // short description: unchanged
  timingCalls=0;assert(XE::wrapHDMIValidateTiming(&tv,nullptr,0xCC)==0 && timingCalls==1);
  puts(argc>1 ? "PASS HDMI depth: real donor entries, installer, TMDS link config and HDMI depth attributes clamped to 8 bits"
              : "PASS HDMI depth: installer (both backends, partial routes), link config and depth attributes clamped to 8 bits, others unchanged");

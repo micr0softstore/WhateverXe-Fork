@@ -58,15 +58,17 @@ constexpr uint64_t clampSupported(uint64_t m) {return m&DeepBits ? (m&~DeepBits)
 // these fields). Observed for the 4K30 TV: RGB 8-bit, RGB 10-bit and YCbCr 4:4:4
 // 8/10-bit variants, and macOS chose YCbCr 4:4:4 10-bit with BT.2020
 // colorimetry (wrong colours or no picture: the donor clocks TMDS at the pixel
-// clock and does not convert to YCbCr). On an HDMI connection validate only RGB
-// (or unspecified) encoding at up to 8 bits, so the RGB 8-bit variant is chosen.
+// clock and does not convert to YCbCr). The descriptions validated here carry
+// capability masks (observed encoding 5 = RGB|YCbCr 4:2:2), not the final
+// variant: rejecting non-RGB masks removed every HDMI mode. Narrow them in place
+// instead, on an HDMI connection: encoding to RGB (the HDMI baseline every sink
+// accepts) and depth to at most 8 bits (8 bits when only deeper ones were set).
 static constexpr Entry validateTiming={"__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy",0x2ffca,
 	{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x48,0x89,0xd1,0x49}};
 constexpr size_t TimingEncoding=0x88,TimingBits=0x8A;
 constexpr uint16_t EncodingRGB444=1; // kIOPixelEncodingRGB444; 0 = unspecified
-constexpr bool timingAllowed(uint16_t encoding,uint16_t bits) {
-	return (!encoding || encoding==EncodingRGB444) && !(bits&DeepBits);
-}
+constexpr uint16_t narrowEncoding(uint16_t encoding) {return encoding ? EncodingRGB444 : 0;}
+constexpr uint16_t narrowBits(uint16_t bits) {return bits&DeepBits ? uint16_t((bits&~DeepBits)|Depth8) : bits;}
 inline bool attributesMatch(const uint8_t *image,size_t size) {
 	return image && size>setAttribute.offset+sizeof(setAttribute.prefix) && size>validateTiming.offset+sizeof(validateTiming.prefix) &&
 		!memcmp(image+setAttribute.offset,setAttribute.prefix,sizeof(setAttribute.prefix)) &&
