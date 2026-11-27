@@ -4761,6 +4761,12 @@ struct Display13FBPipeContext {
     bool wm0Only[2] {};
     // Zero until a real surface/WM retirement at the current display clock.
     uint64_t watermarkClockHz {};
+    // Pixel rate of the last PIPE_WM_LINETIME computed for this pipe (the
+    // native pipe calculation, adlnPipeWMSetup). Its value can follow either
+    // the pipe's real clock or a later pipe-scaler state, depending on whether
+    // the setup ran before the scaler changed (macOS mirroring a 4K desktop
+    // onto the panel). The latch expects what was actually programmed.
+    uint64_t lineTimePixelHz {};
 };
 struct Display13FBPowerContext {
     // Publish with IRQ state only under a quiesced adoption/retirement boundary.
@@ -9986,6 +9992,8 @@ void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject 
 		const auto value=Display13WM::pipeLineTime(htotal,pixel);
 		*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(crtc)+0x84)=value;
 		if(!value)adlnFault(c.watermarkFaulted,__LINE__);
+		const auto pipe=Display13FBMemory::field<uint32_t>(path,0x3640);
+		if(value && pipe<3)c.pipe[pipe].lineTimePixelHz=pixel;
 		record[1]=value;record[2]=htotal;record[3]=pixel;record[4]=params!=nullptr;
 	} else adlnFault(c.watermarkFaulted,__LINE__);
 	record[0]=2;record[5]=valid;record[6]=reinterpret_cast<uintptr_t>(path);
@@ -10192,7 +10200,10 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		void delayUs(unsigned us) {IOSleep(us/1000);}
 	} io {c.map};
 	auto adjust=reinterpret_cast<uint64_t (*)(void *,void *,void *,bool,void *)>(callbackXE->adlnAdjustPixelClock);
-	const auto pipePixel=adjust(c.controller,fb,path,true,nullptr);
+	// The line time is checked against the rate it was computed with; the
+	// current scaler state can differ from the one at pipe setup.
+	const auto adjustedPipe=adjust(c.controller,fb,path,true,nullptr);
+	const auto pipePixel=c.pipe[pipe].lineTimePixelHz ? c.pipe[pipe].lineTimePixelHz : adjustedPipe;
     const auto primaryRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].primary);
     const auto cursorRaw=Display13DBUF::hardwareRaw(c.dbuf,pipe,c.dbuf.pipe[pipe].cursor);
     if(primaryRaw==UINT32_MAX || cursorRaw==UINT32_MAX) {result.status=Display13WM::Status::Input;return result;}

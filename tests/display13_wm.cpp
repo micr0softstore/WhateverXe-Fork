@@ -298,6 +298,24 @@ int main() {
         s=odd.snapshot(mirror);s.framePixelHz=2*594000000ULL;
         assert(latch(odd,s).budgetUs==3*4167+1000);
     }
+    // Observed race (panel pipe A, mirroring): PIPE_WM_LINETIME was programmed
+    // from the real pipe clock (108 at 2104/156.1 MHz; here 2200/148.5 MHz) before
+    // the pipe scaler changed, but the expectation was recomputed from the later
+    // 4x adjusted rate (27) -> Readback at 0x45270, a sticky fault. The latch must
+    // expect the rate the programmed value came from.
+    {
+        auto mirror=plan(3840,2200,594000000,2008,latency,true,false,2160);
+        const auto real=pipeLineTime(2200,148500000),scaled=pipeLineTime(2200,594000000);
+        assert(real==119 && scaled==30);
+        LatchIO stale(mirror);stale.clock=1305600000;stale.regs[0x70190]=(2159U<<16)|3839;stale.regs[0x45270]=real;
+        auto s=stale.snapshot(mirror);s.pipeLineTime=scaled;s.pipePixelHz=594000000;s.framePixelHz=148500000;
+        auto r=latch(stale,s);
+        assert(r.status==Status::Readback && r.lastReg==0x45270 && r.expected==scaled && r.observed==real);
+        LatchIO programmed(mirror);programmed.clock=1305600000;programmed.regs[0x70190]=(2159U<<16)|3839;programmed.regs[0x45270]=real;
+        s=programmed.snapshot(mirror);s.pipeLineTime=real;s.pipePixelHz=148500000;s.framePixelHz=148500000;
+        r=latch(programmed,s);
+        assert(r.status==Status::Complete && r.budgetUs==51001 && programmed.writes.empty());
+    }
     LatchIO flipped(p);flipped.surface=0x40401000;flipped.regs[0x7019C]=flipped.surface;
     auto staleIntent=flipped.snapshot(p);staleIntent.primarySurface=0;
     assert(latch(flipped,staleIntent).status==Status::Readback && !flipped.elapsed);
