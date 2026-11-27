@@ -21,6 +21,8 @@ is set, depth at most 8 bits (8 bits when only deeper ones were set), and wide
 colorimetry 0x100 becomes 0x80 (the policy's own RGB 8-bit variant) when narrowed.
 The donor sees the caller's description unchanged; failed validations, non-HDMI
 connections and short descriptions are untouched; nothing else is written.
+The modeset variant (setupDisplayTiming writes the policy's choice into its output
+V2 +0x88/+0x8A/+0x8C) is narrowed the same way after it returns, on HDMI only.
 getAttributeForConnection is never
 routed here: both backends route it, and the Display13 backend verifies its
 original entry after this installer (a second route left the framebuffer
@@ -58,7 +60,8 @@ headers = (r/'WhateverXe/kern_hdmi_depth.hpp').read_text() + (r/'WhateverXe/kern
 called = {'__ZN31AppleIntelFramebufferController20invokeHotplugHandlerEjN14AppleIntelPort8PortModeE'}
 common = set(re.findall(r'"(__Z\w+)"', headers)) - called
 assert {'__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t','__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm',
-        '__ZN14AppleIntelPort8isHPDLowEv','__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy'} == common, common
+        '__ZN14AppleIntelPort8isHPDLowEv','__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy',
+        '__ZN21AppleIntelFramebuffer18setupDisplayTimingEPK29IODetailedTimingInformationV2PS0_'} == common, common
 backend = set(re.findall(r'"(__Z\w+)"', s))
 assert not common & backend, common & backend
 
@@ -71,6 +74,7 @@ code = r'''
 #include <iterator>
 #include <vector>
 #include <array>
+#include <algorithm>
 using mach_vm_address_t=uintptr_t;
 bool optOut=false;
 bool checkKernelArgument(const char *a){return optOut && !strcmp(a,"-wex-hdmi-deepcolor");}
@@ -81,9 +85,10 @@ struct OSObject {};struct IOService {};
 struct IORegistryEntry {
  unsigned sets=0,attrSets=0;uint32_t last[6] {},attr[6] {};int ready=-1;
  static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}
- uint32_t timing[7] {};
+ uint32_t timing[7] {},modeset[6] {};
  void setProperty(const char *k,const void *v,unsigned n){
   if(!strcmp(k,"WEXHDMIDepthTiming")){assert(n==28);memcpy(timing,v,28);return;}
+  if(!strcmp(k,"WEXHDMIDepthModeset")){assert(n==24);memcpy(modeset,v,24);return;}
   assert(n==24);
   if(!strcmp(k,"WEXHDMIDepth")){memcpy(last,v,24);++sets;}
   else {assert(!strcmp(k,"WEXHDMIDepthAttr"));memcpy(attr,v,24);++attrSets;}
@@ -95,7 +100,7 @@ struct KernelPatcher {
   template<class F>RouteRequest(const char*s,F,uintptr_t&o):symbol(s),original(&o){}};
  unsigned routed=0,calls=0,failCall=0;long shift=0,attrShift=0;
  template<class T>T solveSymbol(size_t,const char *s,uintptr_t a,size_t){
-  for(const auto *e:{&HDMIDepth::entry,&HDMIDepth::setAttribute,&HDMIDepth::validateTiming})
+  for(const auto *e:{&HDMIDepth::entry,&HDMIDepth::setAttribute,&HDMIDepth::validateTiming,&HDMIDepth::setupTiming})
    if(!strcmp(s,e->symbol))return a+e->offset+(e==&HDMIDepth::entry?shift:attrShift);
   assert(false);return 0;}
  void clearError(){}
@@ -104,7 +109,8 @@ struct KernelPatcher {
   if(calls==failCall)return false;routed+=n;return true;}
 };
 struct XE {
- mach_vm_address_t orgTGLSetLinkConfig=0,orgHDMISetAttr=0,orgHDMIValidateTiming=0;
+ mach_vm_address_t orgTGLSetLinkConfig=0,orgHDMISetAttr=0,orgHDMIValidateTiming=0,orgHDMISetupTiming=0;
+ static uint64_t wrapHDMISetupTiming(IOService *fb,const void *in,void *out);
  static int wrapHDMIValidateTiming(IOService *fb,void *description,unsigned long long size);
  bool display13FramebufferRequested=true;void *hdmiFB=nullptr;
  bool hdmiConnection(void *fb) const {return fb && fb==hdmiFB;}
@@ -126,6 +132,10 @@ int nativeSet(IOService*,int,uint32_t a,uintptr_t v){setAttr=a;setSeen=v;return 
 // Donor validation model: records what it receives, then writes the policy's
 // variant (policyEnc/Bits/Col) back into the description, as 0x30456..0x3046E do.
 unsigned timingCalls;int timingResult;uint16_t seenEnc,seenBits,policyEnc,policyBits,policyCol;
+// Donor setupDisplayTiming model: writes the policy's choice into the output V2.
+unsigned setupCalls;uint16_t modesetEnc,modesetBits,modesetCol;
+uint64_t nativeSetup(IOService*,const void*,void *o){++setupCalls;
+ if(o){auto b=(uint8_t*)o;memcpy(b+0x88,&modesetEnc,2);memcpy(b+0x8A,&modesetBits,2);memcpy(b+0x8C,&modesetCol,2);}return 0x1234;}
 int nativeTiming(IOService*,void *d,unsigned long long){++timingCalls;
  if(d){auto b=(uint8_t*)d;memcpy(&seenEnc,b+0xBC,2);memcpy(&seenBits,b+0xBE,2);
   if(!timingResult){memcpy(b+0xBC,&policyEnc,2);memcpy(b+0xBE,&policyBits,2);memcpy(b+0xC0,&policyCol,2);}}
@@ -152,9 +162,15 @@ int main(int argc,char **argv){
  static_assert(clampSupported(6)==2 && clampSupported(0x16)==2 && clampSupported(3)==3 && clampSupported(4)==2 && clampSupported(0x103)==0x103);
  static_assert(ControllerDepth==0x00647064 && ControllerDepthsSupported==0x00677263);
  // Installer.
- std::vector<uint8_t> image(setAttribute.offset+0x1000);
+ std::vector<uint8_t> image(std::max({entry.offset,setAttribute.offset,validateTiming.offset,setupTiming.offset})+0x1000);
  if(argc>1){std::ifstream f(argv[1],std::ios::binary);image.assign(std::istreambuf_iterator<char>(f),{});
-  for(const auto *e:{&entry,&setAttribute,&validateTiming})assert(!memcmp(image.data()+e->offset,e->prefix,sizeof(e->prefix)));
+  for(const auto *e:{&entry,&setAttribute,&validateTiming,&setupTiming})assert(!memcmp(image.data()+e->offset,e->prefix,sizeof(e->prefix)));
+  // setupDisplayTiming writes the policy's variant into out (r14 = rdx, prefix
+  // 49 89 d6): movw 0x88/0x8a/0x8c(%r14) at both result paths.
+  for(uint32_t at:{0x684a2u,0x684aeu,0x684bdu}){const uint8_t w[]={0x66,0x41,0x89,0x8e};assert(!memcmp(image.data()+at,w,4));}
+  for(uint32_t at:{0x68782u,0x68793u,0x687a4u}){const uint8_t w[]={0x66,0x41,0x89,0x86};assert(!memcmp(image.data()+at,w,4));}
+  assert(image[0x684a6]==ModesetEncoding && image[0x684b2]==ModesetBits && image[0x684c1]==ModesetColorimetry);
+  assert(image[0x68786]==ModesetEncoding && image[0x68797]==ModesetBits && image[0x687a8]==ModesetColorimetry);
   // Description layout, from the native copy into its local V2 (0x30279):
   // movzwl desc+0xBC -> V2+0x88 (encoding), movzwl desc+0xBE -> V2+0x8A (depth).
   const uint8_t copy[]={0x41,0x0f,0xb7,0x85,0xbc,0x00,0x00,0x00,0x66,0x89,0x83,0x88,0x00,0x00,0x00,
@@ -167,19 +183,19 @@ int main(int argc,char **argv){
                         0x0f,0xb7,0x45,0x9c,0x66,0x41,0x89,0x85,0xc0,0x00,0x00,0x00};
   assert(!memcmp(image.data()+0x30452,back,sizeof(back)));
   assert(back[8]==TimingEncoding && back[20]==TimingBits && back[32]==TimingColorimetry);}
- else for(const auto *e:{&entry,&setAttribute,&validateTiming})memcpy(image.data()+e->offset,e->prefix,sizeof(e->prefix));
+ else for(const auto *e:{&entry,&setAttribute,&validateTiming,&setupTiming})memcpy(image.data()+e->offset,e->prefix,sizeof(e->prefix));
  auto *root=IORegistryEntry::getRegistryRoot();
  auto install=[&](std::vector<uint8_t> b,KernelPatcher &p,bool d13=true,bool attrs=true){XE x;x.display13FramebufferRequested=d13;root->ready=-1;
   const bool ok=x.processHDMIDepth(p,0,(uintptr_t)b.data(),b.size());
   assert(ok ? x.orgTGLSetLinkConfig==(uintptr_t)b.data()+entry.offset : !x.orgTGLSetLinkConfig);
   if(ok && attrs) assert(root->ready==1 && x.orgHDMISetAttr==(uintptr_t)b.data()+setAttribute.offset &&
-   x.orgHDMIValidateTiming==(uintptr_t)b.data()+validateTiming.offset);
-  else assert(!x.orgHDMISetAttr && !x.orgHDMIValidateTiming && (!ok || root->ready==0));
+   x.orgHDMIValidateTiming==(uintptr_t)b.data()+validateTiming.offset && x.orgHDMISetupTiming==(uintptr_t)b.data()+setupTiming.offset);
+  else assert(!x.orgHDMISetAttr && !x.orgHDMIValidateTiming && !x.orgHDMISetupTiming && (!ok || root->ready==0));
   return ok;};
- {KernelPatcher p;assert(install(image,p) && p.routed==3);}
+ {KernelPatcher p;assert(install(image,p) && p.routed==4);}
  {KernelPatcher p;assert(install(image,p,false,false) && p.routed==1);}   // TGL backend: link config only
  for(size_t i=0;i<sizeof(entry.prefix);++i){auto b=image;b[entry.offset+i]^=1;KernelPatcher p;assert(!install(b,p,true,false)&&!p.routed);}
- for(const auto *e:{&setAttribute,&validateTiming})for(size_t i=0;i<sizeof(e->prefix);++i){
+ for(const auto *e:{&setAttribute,&validateTiming,&setupTiming})for(size_t i=0;i<sizeof(e->prefix);++i){
   auto b=image;b[e->offset+i]^=1;KernelPatcher p;assert(install(b,p,true,false) && p.routed==1);}
  {KernelPatcher p;p.shift=1;assert(!install(image,p,true,false)&&!p.routed);}
  {KernelPatcher p;p.attrShift=1;assert(install(image,p,true,false) && p.routed==1);}
@@ -254,6 +270,23 @@ int main(int argc,char **argv){
   const auto before=d;timingResult=int(0xE00002C2);timingCalls=0;
   assert(XE::wrapHDMIValidateTiming(&tv,d.data(),0xCC)==timingResult && timingCalls==1 && d==before);} // even with deep values present
  {timing(&tv,Case{1,2,0x100});assert(root->timing[5]==(0x100U|(0x100U<<16)));} // RGB 8-bit wide: recorded and kept as is
+ // Modeset output timing (independent expectations; V2 offsets).
+ x.orgHDMISetupTiming=reinterpret_cast<uintptr_t>(nativeSetup);
+ auto modeset=[&](IOService *fb,uint16_t e,uint16_t b,uint16_t c){
+  std::vector<uint8_t> o(0xCC,0x5A),in(0xCC,0x11);modesetEnc=e;modesetBits=b;modesetCol=c;setupCalls=0;
+  const auto inBefore=in;
+  assert(XE::wrapHDMISetupTiming(fb,in.data(),o.data())==0x1234 && setupCalls==1 && in==inBefore);
+  for(size_t i=0;i<o.size();++i)if(i<0x88||i>=0x8E)assert(o[i]==0x5A);
+  uint16_t oe,ob,oc;memcpy(&oe,o.data()+0x88,2);memcpy(&ob,o.data()+0x8A,2);memcpy(&oc,o.data()+0x8C,2);
+  return std::array<uint16_t,3>{oe,ob,oc};};
+ {auto o=modeset(&tv,2,4,0x100);assert(o[0]==1 && o[1]==2 && o[2]==0x80);}   // observed: YCbCr 10-bit wide -> RGB 8-bit
+ assert(root->modeset[1]==1 && root->modeset[2]==1 && root->modeset[3]==(2U|(4U<<16)) && root->modeset[4]==(1U|(2U<<16)) && root->modeset[5]==(0x100U|(0x80U<<16)));
+ {auto o=modeset(&tv,1,2,0x80);assert(o[0]==1 && o[1]==2 && o[2]==0x80 && root->modeset[2]==1);} // already RGB 8-bit
+ {auto o=modeset(&tv,1,2,0x100);assert(o[2]==0x100);}                        // not narrowed: colorimetry kept
+ {auto o=modeset(&panel,2,4,0x100);assert(o[0]==2 && o[1]==4 && o[2]==0x100);} // not HDMI
+ setupCalls=0;assert(XE::wrapHDMISetupTiming(&tv,nullptr,nullptr)==0x1234 && setupCalls==1);
+ static_assert(narrow(Variant{2,4,0x100}).encoding==1 && narrow(Variant{2,4,0x100}).bits==2 && narrow(Variant{2,4,0x100}).colorimetry==0x80);
+ static_assert(narrow(Variant{1,2,0x100}).colorimetry==0x100 && narrow(Variant{0,0,0}).encoding==0);
  {auto o=timing(&tv,Case{2,4,0x100},0,0xC1);assert(o[0]==2 && o[1]==4 && o[2]==0x100);}           // short: untouched
  timingCalls=0;assert(XE::wrapHDMIValidateTiming(&tv,nullptr,0xCC)==0 && timingCalls==1);
  puts(argc>1 ? "PASS HDMI depth: real donor entries, installer, TMDS link config and HDMI depth attributes clamped to 8 bits"

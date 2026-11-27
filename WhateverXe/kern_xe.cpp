@@ -7715,12 +7715,13 @@ bool XE::processHDMIDepth(KernelPatcher &patcher,size_t index,mach_vm_address_t 
  bool attributes=display13FramebufferRequested && attributesMatch(reinterpret_cast<const uint8_t *>(address),size);
  const auto setFn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,setAttribute.symbol,address,size) : 0;patcher.clearError();
  const auto timingFn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,validateTiming.symbol,address,size) : 0;patcher.clearError();
- attributes=attributes && setFn==address+setAttribute.offset && timingFn==address+validateTiming.offset;
+ const auto setupFn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,setupTiming.symbol,address,size) : 0;patcher.clearError();
+ attributes=attributes && setFn==address+setAttribute.offset && timingFn==address+validateTiming.offset && setupFn==address+setupTiming.offset;
  if(attributes) {
   KernelPatcher::RouteRequest routes[]={{setAttribute.symbol,wrapHDMISetAttr,orgHDMISetAttr},
-   {validateTiming.symbol,wrapHDMIValidateTiming,orgHDMIValidateTiming}};
+   {validateTiming.symbol,wrapHDMIValidateTiming,orgHDMIValidateTiming},{setupTiming.symbol,wrapHDMISetupTiming,orgHDMISetupTiming}};
   attributes=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
-  if(!attributes)orgHDMISetAttr=orgHDMIValidateTiming=0;
+  if(!attributes)orgHDMISetAttr=orgHDMIValidateTiming=orgHDMISetupTiming=0;
  }
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthAttrReady",attributes);
  return true;
@@ -7778,6 +7779,30 @@ int XE::wrapHDMIValidateTiming(IOService *fb,void *description,unsigned long lon
   } else if(changes)++hdmiDepthTiming[6];
   IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthTiming",hdmiDepthTiming,sizeof(hdmiDepthTiming));
  }
+ return result;
+}
+
+// The modeset's chosen variant (kern_hdmi_depth.hpp setupTiming). WEXHDMIDepthModeset:
+// {modesets, on HDMI, narrowed, last HDMI encoding|bits<<16 before, after,
+// colorimetry before|after<<16}.
+static uint32_t hdmiDepthModeset[6] {};
+uint64_t XE::wrapHDMISetupTiming(IOService *fb,const void *in,void *out) {
+ using namespace HDMIDepth;
+ const auto result=FunctionCast(wrapHDMISetupTiming,callbackXE->orgHDMISetupTiming)(fb,in,out);
+ ++hdmiDepthModeset[0];
+ if(out && callbackXE->hdmiConnection(fb)) {
+  auto bytes=static_cast<uint8_t *>(out);
+  Variant v {};memcpy(&v.encoding,bytes+ModesetEncoding,2);memcpy(&v.bits,bytes+ModesetBits,2);memcpy(&v.colorimetry,bytes+ModesetColorimetry,2);
+  const auto n=narrow(v);
+  ++hdmiDepthModeset[1];
+  hdmiDepthModeset[3]=v.encoding|(uint32_t(v.bits)<<16);hdmiDepthModeset[4]=n.encoding|(uint32_t(n.bits)<<16);
+  hdmiDepthModeset[5]=v.colorimetry|(uint32_t(n.colorimetry)<<16);
+  if(n.encoding!=v.encoding || n.bits!=v.bits) {
+   ++hdmiDepthModeset[2];
+   memcpy(bytes+ModesetEncoding,&n.encoding,2);memcpy(bytes+ModesetBits,&n.bits,2);memcpy(bytes+ModesetColorimetry,&n.colorimetry,2);
+  }
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthModeset",hdmiDepthModeset,sizeof(hdmiDepthModeset));
  return result;
 }
 

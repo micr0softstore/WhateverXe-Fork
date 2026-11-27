@@ -85,10 +85,27 @@ constexpr uint16_t narrowColorimetry(uint16_t c) {return c==ColorimetryWide ? Co
 constexpr uint16_t EncodingRGB444=1; // kIOPixelEncodingRGB444; 0 = unspecified
 constexpr uint16_t narrowEncoding(uint16_t encoding) {return encoding ? EncodingRGB444 : 0;}
 constexpr uint16_t narrowBits(uint16_t bits) {return bits&DeepBits ? uint16_t((bits&~DeepBits)|Depth8) : bits;}
+// The mode change itself: setDisplayMode -> setupDisplayTiming(in, out) asks the
+// display policy (kAGDCRegisterLinkModesetCallback, controller+0x1BF8) for the
+// variant and writes its pixelEncoding/bitsPerColorComponent/colorimetry/
+// dynamicRange into the output V2 (out+0x88/+0x8A/+0x8C/+0x8E at 0x684A2 and
+// 0x68782). Validation never carried it (observed: 328 HDMI validations, all with
+// encoding and depth 0), while the HDMI transcoder came up at 10 bpc. Narrow the
+// output timing after setupDisplayTiming returns, on an HDMI connection.
+static constexpr Entry setupTiming={"__ZN21AppleIntelFramebuffer18setupDisplayTimingEPK29IODetailedTimingInformationV2PS0_",0x6814c,
+	{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x81,0xec,0xb0,0x00,0x00,0x00,0x49,0x89,0xd6,0x48,0x89,0xf3}};
+constexpr size_t ModesetEncoding=0x88,ModesetBits=0x8A,ModesetColorimetry=0x8C; // V2 offsets of the output timing
 inline bool attributesMatch(const uint8_t *image,size_t size) {
 	return image && size>setAttribute.offset+sizeof(setAttribute.prefix) && size>validateTiming.offset+sizeof(validateTiming.prefix) &&
 		!memcmp(image+setAttribute.offset,setAttribute.prefix,sizeof(setAttribute.prefix)) &&
-		!memcmp(image+validateTiming.offset,validateTiming.prefix,sizeof(validateTiming.prefix));
+		!memcmp(image+validateTiming.offset,validateTiming.prefix,sizeof(validateTiming.prefix)) &&
+		size>setupTiming.offset+sizeof(setupTiming.prefix) && !memcmp(image+setupTiming.offset,setupTiming.prefix,sizeof(setupTiming.prefix));
+}
+// One variant (validation description or modeset output) narrowed in place.
+struct Variant {uint16_t encoding,bits,colorimetry;};
+constexpr Variant narrow(Variant v) {
+	const Variant n {narrowEncoding(v.encoding),narrowBits(v.bits),v.colorimetry};
+	return n.encoding!=v.encoding || n.bits!=v.bits ? Variant {n.encoding,n.bits,narrowColorimetry(v.colorimetry)} : v;
 }
 }
 #endif
