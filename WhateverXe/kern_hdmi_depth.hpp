@@ -52,9 +52,25 @@ constexpr uint64_t Depth8=2,DeepBits=0xFC; // IOGraphics codes, not link-config 
 constexpr uint64_t clampDepth(uint64_t v) {return v&DeepBits ? (v&~uint64_t(0xFF))|Depth8 : v;}
 // Supported depths without the deep ones; 8 bits stays offered if any deep one was.
 constexpr uint64_t clampSupported(uint64_t m) {return m&DeepBits ? (m&~DeepBits)|Depth8 : m;}
+// The depth also arrives inside the mode: AppleGraphicsDevicePolicy offers each
+// HDMI mode in several IODetailedTimingInformationV2 variants (pixelEncoding at
+// +0x88, bitsPerColorComponent at +0x8A; the native validateDetailedTiming reads
+// these fields). Observed for the 4K30 TV: RGB 8-bit, RGB 10-bit and YCbCr 4:4:4
+// 8/10-bit variants, and macOS chose YCbCr 4:4:4 10-bit with BT.2020
+// colorimetry (wrong colours or no picture: the donor clocks TMDS at the pixel
+// clock and does not convert to YCbCr). On an HDMI connection validate only RGB
+// (or unspecified) encoding at up to 8 bits, so the RGB 8-bit variant is chosen.
+static constexpr Entry validateTiming={"__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy",0x2ffca,
+	{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x48,0x89,0xd1,0x49}};
+constexpr size_t TimingEncoding=0x88,TimingBits=0x8A;
+constexpr uint16_t EncodingRGB444=1; // kIOPixelEncodingRGB444; 0 = unspecified
+constexpr bool timingAllowed(uint16_t encoding,uint16_t bits) {
+	return (!encoding || encoding==EncodingRGB444) && !(bits&DeepBits);
+}
 inline bool attributesMatch(const uint8_t *image,size_t size) {
-	return image && size>setAttribute.offset+sizeof(setAttribute.prefix) &&
-		!memcmp(image+setAttribute.offset,setAttribute.prefix,sizeof(setAttribute.prefix));
+	return image && size>setAttribute.offset+sizeof(setAttribute.prefix) && size>validateTiming.offset+sizeof(validateTiming.prefix) &&
+		!memcmp(image+setAttribute.offset,setAttribute.prefix,sizeof(setAttribute.prefix)) &&
+		!memcmp(image+validateTiming.offset,validateTiming.prefix,sizeof(validateTiming.prefix));
 }
 }
 #endif

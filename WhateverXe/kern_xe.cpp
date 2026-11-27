@@ -7714,11 +7714,13 @@ bool XE::processHDMIDepth(KernelPatcher &patcher,size_t index,mach_vm_address_t 
  // (the Display13 backend verifies its original entry after this installer).
  bool attributes=display13FramebufferRequested && attributesMatch(reinterpret_cast<const uint8_t *>(address),size);
  const auto setFn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,setAttribute.symbol,address,size) : 0;patcher.clearError();
- attributes=attributes && setFn==address+setAttribute.offset;
+ const auto timingFn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,validateTiming.symbol,address,size) : 0;patcher.clearError();
+ attributes=attributes && setFn==address+setAttribute.offset && timingFn==address+validateTiming.offset;
  if(attributes) {
-  KernelPatcher::RouteRequest route(setAttribute.symbol,wrapHDMISetAttr,orgHDMISetAttr);
-  attributes=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
-  if(!attributes)orgHDMISetAttr=0;
+  KernelPatcher::RouteRequest routes[]={{setAttribute.symbol,wrapHDMISetAttr,orgHDMISetAttr},
+   {validateTiming.symbol,wrapHDMIValidateTiming,orgHDMIValidateTiming}};
+  attributes=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
+  if(!attributes)orgHDMISetAttr=orgHDMIValidateTiming=0;
  }
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthAttrReady",attributes);
  return true;
@@ -7748,6 +7750,30 @@ int XE::wrapHDMISetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t v
  }
  return FunctionCast(wrapHDMISetAttr,callbackXE->orgHDMISetAttr)(fb,connect,attribute,value);
 }
+// HDMI timing variants: RGB (or unspecified) at up to 8 bits only. WEXHDMIDepthTiming:
+// {validations, on HDMI, rejected, last HDMI encoding|bits<<16, deep variants seen
+// without an HDMI connection (no path yet)}.
+static uint32_t hdmiDepthTiming[5] {};
+int XE::wrapHDMIValidateTiming(IOService *fb,void *description,unsigned long long size) {
+ using namespace HDMIDepth;
+ ++hdmiDepthTiming[0];
+ if(description && size>=TimingBits+2) {
+  uint16_t encoding=0,bits=0;
+  memcpy(&encoding,static_cast<uint8_t *>(description)+TimingEncoding,2);memcpy(&bits,static_cast<uint8_t *>(description)+TimingBits,2);
+  const bool allowed=timingAllowed(encoding,bits);
+  if(callbackXE->hdmiConnection(fb)) {
+   ++hdmiDepthTiming[1];hdmiDepthTiming[3]=encoding|(uint32_t(bits)<<16);
+   if(!allowed) {
+    ++hdmiDepthTiming[2];
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthTiming",hdmiDepthTiming,sizeof(hdmiDepthTiming));
+    return kIOReturnUnsupportedMode;
+   }
+  } else if(!allowed)++hdmiDepthTiming[4];
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthTiming",hdmiDepthTiming,sizeof(hdmiDepthTiming));
+ }
+ return FunctionCast(wrapHDMIValidateTiming,callbackXE->orgHDMIValidateTiming)(fb,description,size);
+}
+
 // Called by the Display13 backend's getAttributeForConnection wrapper after the
 // native query; active with the depth route (same opt-out).
 void XE::hdmiDepthSupported(IOService *fb,uint32_t attribute,uint32_t result,unsigned long *value) {
@@ -20205,6 +20231,12 @@ void displaySnapFired(thread_call_param_t,thread_call_param_t) {
 		if (step<3) {
 			char key[32];snprintf(key,sizeof(key),"WEXDisplaySnap%u",displaySnapSlot++%8);
 			root->setProperty(key,&r,sizeof(r));
+			// The first connection of the boot (HPD high) is kept apart from the ring.
+			static uint32_t firstKept {};
+			if (!(r.trigger&0x100) && firstKept<3) {
+				snprintf(key,sizeof(key),"WEXDisplaySnapFirst%u",firstKept++);
+				root->setProperty(key,&r,sizeof(r));
+			}
 		}
 	}
 	if (step<3) {displaySnapStep=step+1;displaySnapArm(step+1<3 ? displaySnapDelays[step+1] : 15);}

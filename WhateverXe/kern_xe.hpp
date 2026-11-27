@@ -830,7 +830,8 @@ private:
  __attribute__((noinline)) bool processHDMIDepth(KernelPatcher &,size_t,mach_vm_address_t,size_t);
  mach_vm_address_t orgTGLSetLinkConfig {};
  static uint32_t wrapTGLSetLinkConfig(void *port, void *config);
- mach_vm_address_t orgHDMISetAttr {};
+ mach_vm_address_t orgHDMISetAttr {}, orgHDMIValidateTiming {};
+ static int wrapHDMIValidateTiming(IOService *fb, void *description, unsigned long long size);
  static int wrapHDMISetAttr(IOService *fb, int connect, uint32_t attribute, uintptr_t value);
  static void hdmiDepthSupported(IOService *fb, uint32_t attribute, uint32_t result, unsigned long *value);
  bool hdmiConnection(void *fb) const;

@@ -22,7 +22,7 @@ BPC = {0: 8, 1: 10, 2: 6, 3: 12}
 
 def records(text):
     out = []
-    for name, hexdata in re.findall(r'"(WEXDisplaySnap(?:\d|Latest))" = <([0-9a-f]+)>', text):
+    for name, hexdata in re.findall(r'"(WEXDisplaySnap(?:\d|Latest|First\d))" = <([0-9a-f]+)>', text):
         data = bytes.fromhex(hexdata)
         if len(data) != 4 * (4 + COUNT):
             continue
@@ -99,7 +99,7 @@ def main():
     if not found:
         print('no WhateverXe display snapshots (DEBUG build with the snapshot diagnostic required)')
         return 0
-    for name, words in sorted(found, key=lambda x: x[1][3]):
+    for name, words in sorted(found, key=lambda x: (not x[0].startswith('WEXDisplaySnapFirst'), x[1][3])):
         decode(name, words)
     return 0
 
