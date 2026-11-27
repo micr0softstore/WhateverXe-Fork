@@ -306,6 +306,23 @@ inline bool clockFits(const Snapshot &s,uint64_t nativeHz) {
         (!s.cursorActive || (s.cursor && s.cursor->status==Status::Complete &&
             s.cursor->pixelHz && s.cursor->pixelHz<=nativeHz/2));
 }
+// PIPE_WM_LINETIME as programmed: every native writer (enablePipe,
+// enablePipeWatermarks, hwSetMode, hwSetStream, hwUpdateUnderscan) stores the
+// path's committed CRTC value (path+0x1AC). The pipe WM setup computes it for a
+// pending or the committed CRTC, with the pipe-downscale state of that moment
+// (mirroring changes the pipe scaler several times), so the latch expects the
+// committed value and needs the rate it was computed from.
+struct LineTimeRecord {uint32_t value {};uint64_t pixelHz {};};
+constexpr unsigned LineTimeHistory=4;
+// Newest recorded rate whose value equals the committed line time, or 0.
+// Empty entries have value and rate 0, so they never yield a rate.
+inline uint64_t lineTimeRate(const LineTimeRecord (&r)[LineTimeHistory],uint32_t next,uint32_t committed) {
+    for(unsigned i=1;i<=LineTimeHistory;++i) {
+        const auto &e=r[(next+LineTimeHistory-i)%LineTimeHistory];
+        if(e.value==committed)return e.pixelHz;
+    }
+    return 0;
+}
 enum class LatchCheck : uint32_t {None,Controls,OtherPlane,DSB,Clock,Registers,Live,Frame,AwaitingScanout,AwaitingFlip};
 // Which latch input conditions fail (see latch()), as a bit mask for diagnosis.
 namespace LatchInput {

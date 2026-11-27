@@ -298,6 +298,21 @@ int main() {
         s=odd.snapshot(mirror);s.framePixelHz=2*594000000ULL;
         assert(latch(odd,s).budgetUs==3*4167+1000);
     }
+    // Committed line time lookup: the newest computation with the committed value.
+    {
+        LineTimeRecord r[LineTimeHistory] {};unsigned next=0;
+        auto add=[&](uint32_t v,uint64_t hz){r[next++%LineTimeHistory]={v,hz};};
+        assert(!lineTimeRate(r,next,108));
+        add(108,156100000);add(98,171710000);   // underscan (intermediate scaler), then
+        add(108,156200000);                     // a pending mode with the real clock
+        assert(lineTimeRate(r,next,98)==171710000);
+        assert(lineTimeRate(r,next,108)==156200000);   // newest match wins
+        assert(!lineTimeRate(r,next,27) && !lineTimeRate(r,next,0));
+        add(1,1);add(2,2);add(3,3);add(4,4);            // older entries age out
+        assert(!lineTimeRate(r,next,108) && lineTimeRate(r,next,4)==4);
+        r[(next+LineTimeHistory-1)%LineTimeHistory].pixelHz=0;
+        assert(!lineTimeRate(r,next,4));                // a value without a rate is not used
+    }
     // Observed race (panel pipe A, mirroring): PIPE_WM_LINETIME was programmed
     // from the real pipe clock (108 at 2104/156.1 MHz; here 2200/148.5 MHz) before
     // the pipe scaler changed, but the expectation was recomputed from the later

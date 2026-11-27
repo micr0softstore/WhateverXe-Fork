@@ -35,7 +35,7 @@ namespace TGLFBBinding {enum class Status {Unavailable,Complete};struct Readout 
 namespace Display13FBTopology {bool multiOutputWiring(unsigned w){return w!=0;}bool selected(void*,uint32_t*,unsigned){return true;}}
 struct Pipe {
  IOService *memoryFramebuffer{};bool destroyingPath{},wmProgramming{},wmCommitting{};
- unsigned wmPending{};uint64_t watermarkClockHz{},lineTimePixelHz{};Display13WM::Plan wmProgram[2];Display13WM::Latch wmLatch;
+ unsigned wmPending{};uint64_t watermarkClockHz{};Display13WM::LineTimeRecord lineTimes[Display13WM::LineTimeHistory]{};uint32_t lineTimeNext{};Display13WM::Plan wmProgram[2];Display13WM::Latch wmLatch;
 };
 struct Power {
  int *lock{};IOService *controller{};Map *map{};void *power{};
