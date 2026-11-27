@@ -7709,18 +7709,16 @@ bool XE::processHDMIDepth(KernelPatcher &patcher,size_t index,mach_vm_address_t 
  KernelPatcher::RouteRequest route(entry.symbol,wrapTGLSetLinkConfig,orgTGLSetLinkConfig);
  const bool routed=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
  if(!routed){orgTGLSetLinkConfig=0;return false;}
- // Colour depth attributes (HDMI): only with the Display13 backend; the TGL
- // backend routes getAttributeForConnection itself (processKextFull).
+ // Colour depth attribute (HDMI): only with the Display13 backend. Both
+ // backends route getAttributeForConnection themselves; never touch it here
+ // (the Display13 backend verifies its original entry after this installer).
  bool attributes=display13FramebufferRequested && attributesMatch(reinterpret_cast<const uint8_t *>(address),size);
- const Entry *attributeEntries[]={&setAttribute,&getAttribute};
- for(const auto *e:attributeEntries) {
-  const auto fn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,e->symbol,address,size) : 0;patcher.clearError();
-  attributes=attributes && fn==address+e->offset;
- }
+ const auto setFn=attributes ? patcher.solveSymbol<mach_vm_address_t>(index,setAttribute.symbol,address,size) : 0;patcher.clearError();
+ attributes=attributes && setFn==address+setAttribute.offset;
  if(attributes) {
-  KernelPatcher::RouteRequest routes[]={{setAttribute.symbol,wrapHDMISetAttr,orgHDMISetAttr},{getAttribute.symbol,wrapHDMIGetAttr,orgHDMIGetAttr}};
-  attributes=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
-  if(!attributes)orgHDMISetAttr=orgHDMIGetAttr=0;
+  KernelPatcher::RouteRequest route(setAttribute.symbol,wrapHDMISetAttr,orgHDMISetAttr);
+  attributes=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
+  if(!attributes)orgHDMISetAttr=0;
  }
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthAttrReady",attributes);
  return true;
@@ -7750,15 +7748,14 @@ int XE::wrapHDMISetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t v
  }
  return FunctionCast(wrapHDMISetAttr,callbackXE->orgHDMISetAttr)(fb,connect,attribute,value);
 }
-int XE::wrapHDMIGetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t *value) {
+// Called by the Display13 backend's getAttributeForConnection wrapper after the
+// native query; active with the depth route (same opt-out).
+void XE::hdmiDepthSupported(IOService *fb,uint32_t attribute,uint32_t result,unsigned long *value) {
  using namespace HDMIDepth;
- const auto r=FunctionCast(wrapHDMIGetAttr,callbackXE->orgHDMIGetAttr)(fb,connect,attribute,value);
- if(!r && value && attribute==ControllerDepthsSupported && callbackXE->hdmiConnection(fb)) {
-  const auto out=clampSupported(*value);
-  ++hdmiDepthAttr[2];if(out!=*value) {++hdmiDepthAttr[3];*value=static_cast<uintptr_t>(out);}
-  hdmiDepthPublish();
- }
- return r;
+ if(!callbackXE->orgHDMISetAttr || result || !value || attribute!=ControllerDepthsSupported || !callbackXE->hdmiConnection(fb))return;
+ const auto out=clampSupported(*value);
+ ++hdmiDepthAttr[2];if(out!=*value) {++hdmiDepthAttr[3];*value=static_cast<unsigned long>(out);}
+ hdmiDepthPublish();
 }
 
 // A TMDS port asks for 8 bits per component instead of 10 (kern_hdmi_depth.hpp).
@@ -8734,6 +8731,7 @@ uint32_t XE::wrapAlderLakeNConnectionAttr(IOService *fb,int connection,uint32_t 
     uint64_t r[16] {1,2,0,static_cast<uint32_t>(connection),attribute};
     adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Entry",r);
     const auto result=FunctionCast(wrapAlderLakeNConnectionAttr,callbackXE->orgAlderLakeNConnectionAttr)(fb,connection,attribute,value);
+    hdmiDepthSupported(fb,attribute,result,value);
     r[5]=result;r[6]=!result && value ? *value : 0;adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Attr","Last",r);
     if(attribute=='cena' || attribute=='enab' || attribute=='flgs') {
         char key[64];snprintf(key,sizeof(key),"N97FBAttr%u_%08x",static_cast<uint32_t>(r[2]),attribute);
