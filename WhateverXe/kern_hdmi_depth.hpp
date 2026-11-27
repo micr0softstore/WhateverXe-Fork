@@ -70,8 +70,18 @@ static constexpr Entry validateTiming={"__ZN21AppleIntelFramebuffer22validateDet
 // V2+0x48, desc+0xBC -> pixelEncoding +0x88, desc+0xBE -> bitsPerColorComponent
 // +0x8A, desc+0xC0 -> colorimetry +0x8C). An earlier revision used the V2 offsets
 // on the description and rewrote vertical blanking (V2+0x54) instead.
-constexpr size_t TimingV2=0x34,TimingEncoding=TimingV2+0x88,TimingBits=TimingV2+0x8A;
-static_assert(TimingEncoding==0xBC && TimingBits==0xBE,"description layout");
+constexpr size_t TimingV2=0x34,TimingEncoding=TimingV2+0x88,TimingBits=TimingV2+0x8A,TimingColorimetry=TimingV2+0x8C;
+static_assert(TimingEncoding==0xBC && TimingBits==0xBE && TimingColorimetry==0xC0,"description layout");
+// The fields arrive empty (observed 0 for every HDMI validation): the native
+// validation asks the display policy (controller+0x1BF8) and copies its chosen
+// variant back into desc+0x38..0xC1 (0x302BE..0x3046E), encoding, depth and
+// colorimetry included, then validates bandwidth/lanes with it. So narrow after
+// a successful native validation. Colorimetry follows the RGB 8-bit variant the
+// policy itself offered (pColometry 0x80, observed with pEnc 1/pBPC 2) instead
+// of the wide 0x100 it pairs with 10-bit/YCbCr; range (+0xC2) is not written back
+// natively and stays.
+constexpr uint16_t ColorimetryWide=0x100,ColorimetryDefault=0x80;
+constexpr uint16_t narrowColorimetry(uint16_t c) {return c==ColorimetryWide ? ColorimetryDefault : c;}
 constexpr uint16_t EncodingRGB444=1; // kIOPixelEncodingRGB444; 0 = unspecified
 constexpr uint16_t narrowEncoding(uint16_t encoding) {return encoding ? EncodingRGB444 : 0;}
 constexpr uint16_t narrowBits(uint16_t bits) {return bits&DeepBits ? uint16_t((bits&~DeepBits)|Depth8) : bits;}

@@ -7750,33 +7750,35 @@ int XE::wrapHDMISetAttr(IOService *fb,int connect,uint32_t attribute,uintptr_t v
  }
  return FunctionCast(wrapHDMISetAttr,callbackXE->orgHDMISetAttr)(fb,connect,attribute,value);
 }
-// HDMI timing capability masks narrowed to RGB at up to 8 bits (in place).
-// WEXHDMIDepthTiming: {validations, on HDMI, narrowed, last HDMI encoding|bits<<16
-// before, after, last colorimetry|range<<16, deep/non-RGB masks seen without an
-// HDMI path}.
+// HDMI timing narrowed to RGB at up to 8 bits after the native validation filled
+// in the display policy's variant (kern_hdmi_depth.hpp). WEXHDMIDepthTiming:
+// {validations, successful on HDMI, narrowed, last HDMI encoding|bits<<16 before,
+// after, colorimetry before|after<<16, would-narrow without an HDMI path}.
 static uint32_t hdmiDepthTiming[7] {};
 int XE::wrapHDMIValidateTiming(IOService *fb,void *description,unsigned long long size) {
  using namespace HDMIDepth;
+ const int result=FunctionCast(wrapHDMIValidateTiming,callbackXE->orgHDMIValidateTiming)(fb,description,size);
  ++hdmiDepthTiming[0];
- if(description && size>=TimingBits+6) { // through dynamicRange (desc+0xC2)
+ if(!result && description && size>=TimingColorimetry+2) {
   auto bytes=static_cast<uint8_t *>(description);
-  uint16_t encoding=0,bits=0,colorimetry=0,range=0;
-  memcpy(&encoding,bytes+TimingEncoding,2);memcpy(&bits,bytes+TimingBits,2);
-  memcpy(&colorimetry,bytes+TimingBits+2,2);memcpy(&range,bytes+TimingBits+4,2);
+  uint16_t encoding=0,bits=0,colorimetry=0;
+  memcpy(&encoding,bytes+TimingEncoding,2);memcpy(&bits,bytes+TimingBits,2);memcpy(&colorimetry,bytes+TimingColorimetry,2);
   const auto narrowedEncoding=narrowEncoding(encoding),narrowedBits=narrowBits(bits);
   const bool changes=narrowedEncoding!=encoding || narrowedBits!=bits;
+  const auto narrowedColorimetry=changes ? narrowColorimetry(colorimetry) : colorimetry;
   if(callbackXE->hdmiConnection(fb)) {
    ++hdmiDepthTiming[1];
    hdmiDepthTiming[3]=encoding|(uint32_t(bits)<<16);hdmiDepthTiming[4]=narrowedEncoding|(uint32_t(narrowedBits)<<16);
-   hdmiDepthTiming[5]=colorimetry|(uint32_t(range)<<16);
+   hdmiDepthTiming[5]=colorimetry|(uint32_t(narrowedColorimetry)<<16);
    if(changes) {
     ++hdmiDepthTiming[2];
     memcpy(bytes+TimingEncoding,&narrowedEncoding,2);memcpy(bytes+TimingBits,&narrowedBits,2);
+    memcpy(bytes+TimingColorimetry,&narrowedColorimetry,2);
    }
   } else if(changes)++hdmiDepthTiming[6];
   IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthTiming",hdmiDepthTiming,sizeof(hdmiDepthTiming));
  }
- return FunctionCast(wrapHDMIValidateTiming,callbackXE->orgHDMIValidateTiming)(fb,description,size);
+ return result;
 }
 
 // Called by the Display13 backend's getAttributeForConnection wrapper after the
