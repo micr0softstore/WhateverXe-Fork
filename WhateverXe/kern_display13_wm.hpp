@@ -252,6 +252,11 @@ struct Snapshot {
     uint64_t pipePixelHz {};
     unsigned pipeIndex {}; // Display pipe, not physical HDMI DDI or framebuffer index.
     Display13Transcoder::Bindings transcoders;
+    // The pipe's real pixel clock, for frame timing. pipePixelHz is the native
+    // pipe-downscale-adjusted rate (bandwidth/line time); with a pipe scaler
+    // (macOS mirroring a 3840x2160 desktop onto the panel) a frame still lasts
+    // htotal*vtotal at the real clock. 0: use pipePixelHz.
+    uint64_t framePixelHz {};
 };
 // FlushTriggerPackets writes these native packets in append order. A flip
 // queued after WM enable may supersede the surface sampled at enable time.
@@ -385,8 +390,11 @@ template<class IO> Latch latch(IO &io,const Snapshot &s) {
     if(!Display13FBIRQ::powered(wells,s.pipeIndex)) {r.status=Status::Power;return r;}
     const auto ht=io.read(timing),vt=io.read(timing+0xC);
     const auto htotal=((ht>>16)&0x3FFF)+1,vtotal=((vt>>16)&0x3FFF)+1;
-    if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=s.primary->htotal || !s.primary->height || s.primary->height>8192 || vtotal<s.primary->height || !s.primary->pixelHz) {r.status=Status::Input;return r;}
-    const auto period=ceilDiv(uint64_t(htotal)*vtotal*1000000,s.pipePixelHz);
+    // A downscaled plane can be taller than the pipe (its source height), so the
+    // plane height is bounded on its own, not by vtotal.
+    if(ht==UINT32_MAX || vt==UINT32_MAX || htotal!=s.primary->htotal || !s.primary->height || s.primary->height>8192 || !s.primary->pixelHz) {r.status=Status::Input;return r;}
+    const auto frameHz=s.framePixelHz && s.framePixelHz<=s.pipePixelHz ? s.framePixelHz : s.pipePixelHz;
+    const auto period=ceilDiv(uint64_t(htotal)*vtotal*1000000,frameHz);
     if(period<1000 || period>100000) {r.status=Status::Input;return r;}
     r.budgetUs=static_cast<uint32_t>(3*period+1000);
     r.frameBefore=io.read(0x70040+bank);

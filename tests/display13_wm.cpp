@@ -279,6 +279,25 @@ int main() {
     LatchIO committed(p);const auto proof=latch(committed,committed.snapshot(p));
     assert(proof.status==Status::Complete && proof.frameBefore==100 && proof.frameAfter==101 && proof.waitUs==2000);
     assert(proof.budgetUs==51001 && committed.writes.empty());
+    // Mirroring: a 3840x2160 plane downscaled 2x2 onto this 1920x1080 pipe
+    // (vtotal 1125). The plane is taller than vtotal; the adjusted rate is 4x the
+    // 148.5 MHz pipe clock, but a frame still lasts 2200x1125 at 148.5 MHz.
+    {
+        auto mirror=plan(3840,2200,594000000,2008,latency,true,false,2160);
+        assert(mirror.status==Status::Complete && mirror.sagv.enable);
+        LatchIO io(mirror);io.clock=1305600000;io.regs[0x70190]=(2159U<<16)|3839; // CDCLK 652.8 MHz, as observed
+        auto s=io.snapshot(mirror);s.framePixelHz=148500000;
+        auto r=latch(io,s);
+        assert(r.status==Status::Complete && r.budgetUs==51001 && io.writes.empty());
+        // Without the real clock the budget is a quarter frame (legacy fallback).
+        LatchIO legacy(mirror);legacy.clock=1305600000;legacy.regs[0x70190]=(2159U<<16)|3839;
+        r=latch(legacy,legacy.snapshot(mirror));
+        assert(r.status==Status::Complete && r.budgetUs==3*4167+1000);
+        // A frame clock above the adjusted rate is not trusted.
+        LatchIO odd(mirror);odd.clock=1305600000;odd.regs[0x70190]=(2159U<<16)|3839;
+        s=odd.snapshot(mirror);s.framePixelHz=2*594000000ULL;
+        assert(latch(odd,s).budgetUs==3*4167+1000);
+    }
     LatchIO flipped(p);flipped.surface=0x40401000;flipped.regs[0x7019C]=flipped.surface;
     auto staleIntent=flipped.snapshot(p);staleIntent.primarySurface=0;
     assert(latch(flipped,staleIntent).status==Status::Readback && !flipped.elapsed);

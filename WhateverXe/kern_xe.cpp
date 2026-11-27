@@ -10199,7 +10199,11 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 	const Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
-		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
+		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders,
+		// Frame timing uses the mode's real pixel clock (path+0x118, the value the
+		// native adjustment starts from), not the downscale-adjusted pipe rate.
+		// Joined pipes keep the adjusted rate, as before.
+		Display13FBMemory::field<uint8_t>(fb,0x425C) ? 0 : Display13FBMemory::field<uint64_t>(path,0x118)
 	};
 	// First input rejection per pipe: which latch conditions failed, with rates
 	// and clocks (N97FBWMLatchInput[Pipe<n>]: reasons, plane/pipe/cursor Hz,
