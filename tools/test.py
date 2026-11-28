@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_TESTS = """
 tgl_aux_observer tgl_aux_parent tgl_ccs
-tgl_gt2_urb framebuffer_training_registration panel_replug hdmi_depth framebuffer_common display13_shared_registration
+tgl_gt2_urb framebuffer_training_registration panel_replug hdmi_depth flip_guard framebuffer_common display13_shared_registration
 profile_admission firmware_readout display13_offline adlp_fb_candidate display13_tc_native
 display13_ddc adlp_load_only small_gt_urb display_backend_dispatch tgl_agdc_port_status
 display_contract_adapter tgl_agdc_aux_observer xe_data_access adls_aux_parent adls_lane_power
@@ -45,7 +45,7 @@ FAMILIES = {'BigSur':'bigsur', 'Monterey':'monterey', 'Ventura':'ventura',
 DONOR_TESTS = """dsi_aperture_adapter display13_boot_handoff tgl_aux_native tgl_boot_power tgl_disable_native display13_agdc display13_shutdown dsi_update_dispatch dsi_path_disposal
 dsi_surface dsi_native_cache dsi_native_mode dsi_boot_probe dsi_port_adapter
 dsi_apple_adapter dsi_apple_timing_native adls_ddi_power_native display13_tc_preparation
-display13_retirement display13_port_wait framebuffer_training_registration panel_replug hdmi_depth
+display13_retirement display13_port_wait framebuffer_training_registration panel_replug hdmi_depth flip_guard
 framebuffer_common tgl_hdmi_wiring framebuffer_donor_runtime display13_training_lease
 display13_tc_native display13_ddc tgl_power_fuses display13_aux display13_sst
 display13_combo_clock adls_panel_pwm display13_panel_runtime tgl_panel_timing

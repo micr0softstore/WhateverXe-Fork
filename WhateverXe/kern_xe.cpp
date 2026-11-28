@@ -91,6 +91,7 @@
 #include "kern_gpu_journal.hpp"
 #include "kern_panel_replug.hpp"
 #include "kern_hdmi_depth.hpp"
+#include "kern_flip_guard.hpp"
 #include "kern_display_snapshot.hpp"
 #include <Headers/kern_nvram.hpp>
 #include "kern_tgl_aux_call.hpp"
@@ -7839,6 +7840,32 @@ uint32_t XE::wrapTGLSetLinkConfig(void *port,void *config) {
  return FunctionCast(wrapTGLSetLinkConfig,callbackXE->orgTGLSetLinkConfig)(port,config);
 }
 
+// Flip on a framebuffer without a path (kern_flip_guard.hpp): exact entry and
+// native slot code, one route. tglInstallSonomaSurfaceABI may patch an interior
+// instruction of the same function (0x3A029); the route only replaces the entry.
+bool XE::processFlipGuard(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ using namespace FlipGuard;
+ if(!matches(reinterpret_cast<const uint8_t *>(address),size))return false;
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,entry.symbol,address,size);patcher.clearError();
+ if(fn!=address+entry.offset)return false;
+ KernelPatcher::RouteRequest route(entry.symbol,wrapFlipLogState,orgFlipLogState);
+ const bool routed=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
+ if(!routed){orgFlipLogState=0;return false;}
+ return true;
+}
+
+// WEXFlipGuard: {flips logged, skipped for an empty path slot}.
+void XE::wrapFlipLogState(void *fb,void *transaction,void *args) {
+ static uint32_t record[2] {};
+ ++record[0];
+ if(fb && !FlipGuard::selectedPath(fb)) {
+  ++record[1];
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipGuard",record,sizeof(record));
+  return;
+ }
+ FunctionCast(wrapFlipLogState,callbackXE->orgFlipLogState)(fb,transaction,args);
+}
+
 bool XE::processDisplay13Training(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!adlnOutputWiring.links())return true;
  using namespace FramebufferTrainingNative;
@@ -13327,6 +13354,7 @@ bool XE::processFramebufferCommon(KernelPatcher &patcher,size_t index,mach_vm_ad
  // Optional; without it the panel keeps the lid probe alone.
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelReplugReady",framebufferTrainingHooksReady && processPanelReplug(patcher,index,address,size));
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIDepthReady",framebufferTrainingHooksReady && processHDMIDepth(patcher,index,address,size));
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipGuardReady",processFlipGuard(patcher,index,address,size));
  const bool ready=tglSonomaSurfaceFramebufferReady && tglPlatformNVRAMReady && probe && tglFramebufferInitReady && laneReady && agdc && runtime && framebufferTrainingHooksReady;
  uint32_t record[]={4,tglPlatformNVRAMReady,probe,tglFramebufferInitReady,tglSonomaSurfaceFramebufferReady,laneReady,agdc,runtime,framebufferTrainingHooksReady,ready};
  auto root=IORegistryEntry::getRegistryRoot();

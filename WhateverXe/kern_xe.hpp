@@ -831,6 +831,10 @@ private:
  mach_vm_address_t orgTGLSetLinkConfig {};
  static uint32_t wrapTGLSetLinkConfig(void *port, void *config);
  mach_vm_address_t orgHDMISetAttr {}, orgHDMIValidateTiming {}, orgHDMISetupTiming {};
+ // Flip on a framebuffer without a path (kern_flip_guard.hpp).
+ __attribute__((noinline)) bool processFlipGuard(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+ mach_vm_address_t orgFlipLogState {};
+ static void wrapFlipLogState(void *fb, void *transaction, void *args);
  static uint64_t wrapHDMISetupTiming(IOService *fb, const void *in, void *out);
  static int wrapHDMIValidateTiming(IOService *fb, void *description, unsigned long long size);
  static int wrapHDMISetAttr(IOService *fb, int connect, uint32_t attribute, uintptr_t value);

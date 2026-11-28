@@ -56,14 +56,21 @@ assert s.count('processHDMIDepth(patcher,index,address,size)') == 1
 # made the Display13 backend refuse to start the framebuffer).
 # Routed by the common installers (processHDMIDepth, processPanelReplug); called
 # functions such as invokeHotplugHandler stay untouched and may be backend-routed.
-headers = (r/'WhateverXe/kern_hdmi_depth.hpp').read_text() + (r/'WhateverXe/kern_panel_replug.hpp').read_text()
+headers = ((r/'WhateverXe/kern_hdmi_depth.hpp').read_text() + (r/'WhateverXe/kern_panel_replug.hpp').read_text() +
+           (r/'WhateverXe/kern_flip_guard.hpp').read_text())
 called = {'__ZN31AppleIntelFramebufferController20invokeHotplugHandlerEjN14AppleIntelPort8PortModeE'}
 common = set(re.findall(r'"(__Z\w+)"', headers)) - called
 assert {'__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t','__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm',
         '__ZN14AppleIntelPort8isHPDLowEv','__ZN21AppleIntelFramebuffer22validateDetailedTimingEPvy',
-        '__ZN21AppleIntelFramebuffer18setupDisplayTimingEPK29IODetailedTimingInformationV2PS0_'} == common, common
+        '__ZN21AppleIntelFramebuffer18setupDisplayTimingEPK29IODetailedTimingInformationV2PS0_',
+        '__ZN21AppleIntelFramebuffer10logFBStateEP30IOAccelDisplayPipeTransaction2P19FlipTransactionArgs'} == common, common
+# Shared on purpose: tglInstallSonomaSurfaceABI resolves logFBState and patches one
+# interior instruction (0x3A029, flip-history surface ID); the flip guard only
+# replaces the entry (0x39FBA). Any other overlap fails.
+interior = {'__ZN21AppleIntelFramebuffer10logFBStateEP30IOAccelDisplayPipeTransaction2P19FlipTransactionArgs'}
+assert '{0x3A029,3,' in s and '0x39FBAU' in s
 backend = set(re.findall(r'"(__Z\w+)"', s))
-assert not common & backend, common & backend
+assert not (common - interior) & backend, (common - interior) & backend
 
 code = r'''
 #include "kern_hdmi_depth.hpp"
