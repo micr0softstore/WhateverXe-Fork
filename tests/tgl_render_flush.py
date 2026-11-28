@@ -29,16 +29,13 @@ for off,old,new in zip(sites,find,replace):
  assert bytes(expected)==new
 assert data[0x51a3a:0x51a44]==bytes.fromhex('48bb0400007a98441000')
 # Outside Tiger Lake the invalidate keeps the native constant-cache bit (DW1 bit 3)
-# beside the added state (bit 2) and command-cache (bit 29) invalidation, plus the
-# instruction cache (bit 11, trial); Linux gen12_emit_flush_rcs sets all of them
-# per request. Tiger Lake keeps the Vol14 erratum variant from the table.
-kept=bytes(int(v.strip(),0) for v in re.search(r'static const uint8_t flushKeptInvalidate\[10\] \{([^}]+)\}',source).group(1).split(','))
-assert kept[:6]==replace[3][:6] # same movabs encoding, header with HDC flush
-assert int.from_bytes(kept[6:10],'little')==(0x00104498|1<<2|1<<11|1<<29)==0x20104C9C
-assert int.from_bytes(replace[3][6:10],'little')==(0x00104498&~(1<<3))|1<<2|1<<29 # Tiger Lake erratum variant
+# beside the added state (bit 2) and command-cache (bit 29) invalidation:
+# 0x00104498 -> 0x2010449C (Linux gen12_emit_flush_rcs sets CONST_CACHE_INVALIDATE).
 assert 'const bool tglConstInvalidateKept=xeProfile.family!=XELP::Family::TigerLake;' in source
-assert 'const uint8_t *applied=(n==3 && tglConstInvalidateKept) ? flushKeptInvalidate : flushReplace[n];' in source
-assert '!memcmp(site,applied,sizeof(flushFind[n]))' in source
+assert 'if(tglConstInvalidateKept)flushApplied[3][6]|=8;' in source
+kept=bytearray(replace[3]);kept[6]|=8
+assert int.from_bytes(kept[6:10],'little')==(0x00104498|1<<2|1<<29) and bytes(kept)==bytes.fromhex('48bb0402007a9c441020')
+assert int.from_bytes(replace[3][6:10],'little')==(0x00104498&~(1<<3))|1<<2|1<<29 # Tiger Lake erratum variant
 with tempfile.TemporaryDirectory(prefix='tgl-render-flush-') as tmp:
  p=Path(tmp)
  code=r'''
