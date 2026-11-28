@@ -541,17 +541,7 @@ static bool tglCPSPrepare(void *owner) {
  // complete TGL timer value after every context restore; no read/modify/write.
  // r160: Wa_1606931601, masked EU early-read disable. Existing multicast
  // steering is retained; this adds no CPU MMIO write or synchronization wait.
- // Gen12 3D workarounds that Linux keeps set for TGL/RKL/ADL-S/ADL-P and that
- // neither native driver programs for Metal (the GL driver toggles 0x7010
- // itself): Wa_1409804808 push-constant deref hold disable (0xE4F4 bit 8),
- // Wa_1806527549 HiZ LE/GE depth-test optimization disable (0x7018 bit 13,
- // Mesa anv keeps it set for every depth format), Wa_1508744258 RCC RHWO
- // optimization disable (0x7010 bit 14, anv's default outside resolves),
- // Wa_14010229206 TDL push disable (0xE48C bit 9), Wa_1406941453 SMALLPL
- // (0xE18C bit 15). Observed without them: one Metal draw (GE depth test)
- // with identical inputs gave different depth and geometry on every replay.
- const uint32_t batch[] {0,0x1100000D,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x41004100,
-  0x7018,0x20002000,0x7010,0x40004000,0xE48C,0x02000200,0xE18C,0x80008000,0x05000000};
+ const uint32_t batch[] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};
  bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
  // Publish CPU writes before first GPU use, independent of LLC policy.
