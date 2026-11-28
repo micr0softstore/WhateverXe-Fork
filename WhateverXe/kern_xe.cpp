@@ -70,6 +70,7 @@
 #include "kern_donor.hpp"
 #include "kern_tgl_csb.hpp"
 #include "kern_tgl_context_cache.hpp"
+#include "kern_tgl_aux_inv.hpp"
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_rpcs.hpp"
 #include "kern_tgl_vm.hpp"
@@ -734,6 +735,31 @@ void tglBaseTLBWrite(void *ring) {
  write(ring,&disable,1);
  FunctionCast(tglBaseTLBWrite,tglOrigBaseTLBWrite)(ring);
  write(ring,&enable,1);
+}
+// Trial (non-TGL): complete the native AUX-TT invalidation as Linux
+// gen12_emit_aux_table_inv does. waitForSpace reserves the extra DWORDs.
+uintptr_t tglOrigAuxTLBWrite {};
+uint32_t tglAuxWaitCounters[2] {}; // waits emitted, unhandled engines passed through
+void tglAuxTLBWrite(void *ring) {
+ const auto engine=*reinterpret_cast<const int8_t *>(static_cast<uint8_t *>(ring)+0x40);
+ if(!TGLAuxInv::engineHandled(engine)) {
+  __atomic_fetch_add(&tglAuxWaitCounters[1],1,__ATOMIC_RELAXED);
+  FunctionCast(tglAuxTLBWrite,tglOrigAuxTLBWrite)(ring);return;
+ }
+ auto write=reinterpret_cast<bool (*)(void *,const uint32_t *,uint32_t)>(tglRCSWriteBuffer);
+ const uint32_t disable=TGLAuxInv::PreparserDisable,enable=TGLAuxInv::PreparserEnable;
+ uint32_t wait[5];TGLAuxInv::waitWords(TGLAuxInv::registerFor(engine),wait);
+ write(ring,&disable,1);
+ FunctionCast(tglAuxTLBWrite,tglOrigAuxTLBWrite)(ring);
+ write(ring,wait,5);
+ write(ring,&enable,1);
+ __atomic_fetch_add(&tglAuxWaitCounters[0],1,__ATOMIC_RELAXED);
+}
+bool tglAuxWaitSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[3] {1};
+ for(unsigned i=0;i<2;++i)out[i+1]=__atomic_load_n(&tglAuxWaitCounters[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
 }
 // getBuffer can clone/map the semaphore batch AFTER waitForSpace. Reserve an
 // extra native invalidation up front; otherwise writeBuffer ignores a newly
@@ -12172,6 +12198,39 @@ static void tglInstallHangWakeBalance(KernelPatcher &patcher,size_t index,mach_v
 }
 // -wex-noccs: see kern_tgl_noccs.hpp. Applied before the donor accelerator
 // starts, so populateAccelConfig reads its code default. Kept out of
+// processTGLAccelerator's frame (boot stack budget). Trial (non-TGL): complete
+// each native AUX-TT invalidation with a register poll, as Linux
+// gen12_emit_aux_table_inv. Reserve first, then route; a failed route restores
+// the native reservation.
+static bool tglAuxWaitRequested {};
+static __attribute__((noinline)) void tglInstallAuxWait(KernelPatcher &patcher,KernelPatcher::KextInfo *graphics,size_t index,mach_vm_address_t address,size_t size) {
+ const char *auxWrite="__ZN20IGHardwareRingBuffer16writeFlushAuxTLBEv";
+ bool auxWaitOK=tglAuxWaitRequested && tglRCSWriteBuffer &&
+  TGLAuxInv::matches(reinterpret_cast<const uint8_t *>(address),size) &&
+  patcher.solveSymbol<mach_vm_address_t>(index,auxWrite,address,size)==address+TGLAuxInv::WriteEntry;
+ patcher.clearError();
+ if(auxWaitOK) {
+  auto site=reinterpret_cast<uint8_t *>(address+TGLAuxInv::ReserveSite);
+  KernelPatcher::LookupPatch reserve {graphics,TGLAuxInv::reserveNative,TGLAuxInv::reserveTrial,sizeof(TGLAuxInv::reserveTrial),1};
+  patcher.applyLookupPatch(&reserve,site,sizeof(TGLAuxInv::reserveTrial)+1);
+  auxWaitOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,TGLAuxInv::reserveTrial,sizeof(TGLAuxInv::reserveTrial));
+  patcher.clearError();
+  if(auxWaitOK) {
+   KernelPatcher::RouteRequest aux[] {{auxWrite,tglAuxTLBWrite,tglOrigAuxTLBWrite}};
+   auxWaitOK=patcher.routeMultiple(index,aux,arrsize(aux),address,size);
+   patcher.clearError();
+   if(!auxWaitOK) {
+    KernelPatcher::LookupPatch undo {graphics,TGLAuxInv::reserveTrial,TGLAuxInv::reserveNative,sizeof(TGLAuxInv::reserveTrial),1};
+    patcher.applyLookupPatch(&undo,site,sizeof(TGLAuxInv::reserveTrial)+1);
+    patcher.clearError();
+   }
+  }
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLAuxInvalidateWaitReady",auxWaitOK);
+ if(auxWaitOK)if(auto live=OSSerializer::forTarget(nullptr,tglAuxWaitSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLAuxInvalidateWaitLive",live);live->release();
+ }
+}
 // processTGLAccelerator's frame (boot stack budget). WhateverXeNoCCS:
 // {occurrences, patched}.
 static __attribute__((noinline)) void tglInstallNoCCS(KernelPatcher &patcher,KernelPatcher::KextInfo *graphics,mach_vm_address_t address,size_t size) {
@@ -12883,16 +12942,17 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// state/command invalidation, as Linux gen12_emit_flush_rcs invalidates
 			// the constant cache on every request for TGL and ADL-P alike.
 			// Trial: Minecraft (Vulkan) on ADL-P rendered nondeterministic geometry.
-			uint8_t flushApplied[arrsize(flushSites)][10];
-			memcpy(flushApplied,flushReplace,sizeof(flushApplied));
+			// DW1 0x00104498 -> 0x20104C9C: native constant (bit 3) kept, state
+			// (bit 2), instruction (bit 11, trial) and command-cache (bit 29) added.
+			static const uint8_t flushKeptInvalidate[10] {0x48,0xBB,0x04,0x02,0x00,0x7A,0x9C,0x4C,0x10,0x20};
 			const bool tglConstInvalidateKept=xeProfile.family!=XELP::Family::TigerLake;
-			if(tglConstInvalidateKept)flushApplied[3][6]|=8;
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassConstInvalidateKept",tglConstInvalidateKept);
 			for (size_t n=0;flushOK && n<arrsize(flushSites);++n) {
 				auto site=reinterpret_cast<uint8_t *>(address+flushSites[n]);
-				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],flushApplied[n],sizeof(flushFind[n]),1};
+				const uint8_t *applied=(n==3 && tglConstInvalidateKept) ? flushKeptInvalidate : flushReplace[n];
+				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],applied,sizeof(flushFind[n]),1};
 				patcher.applyLookupPatch(&patch,site,sizeof(flushFind[n])+1);
-				flushOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,flushApplied[n],sizeof(flushApplied[n]));
+				flushOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,applied,sizeof(flushFind[n]));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRCSCompletionFlushReady",flushOK);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassFlushReady",flushOK);
@@ -13115,6 +13175,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             if(auto live=OSSerializer::forTarget(nullptr,tglSemaphoreSerialize)) {
              IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBLive",live);live->release();
             }
+            tglAuxWaitRequested=semaphoreTLBOK && xeProfile.family!=XELP::Family::TigerLake;
+            tglInstallAuxWait(patcher,currentGraphics,index,address,size);
 			// r120: failure-path capture only. Native dumpBatchBuffer is a stub;
 			// reuse the native pending resource cache and saved debug registers.
 			const char *hangDump="__ZN20IGHardwareRingBuffer14dumpRingBufferER14debugRegisters";

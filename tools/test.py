@@ -14,7 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_TESTS = """
 tgl_aux_observer tgl_aux_parent tgl_ccs
-tgl_gt2_urb framebuffer_training_registration panel_replug hdmi_depth flip_guard framebuffer_common display13_shared_registration
+tgl_gt2_urb framebuffer_training_registration panel_replug hdmi_depth flip_guard tgl_aux_inv framebuffer_common display13_shared_registration
 profile_admission firmware_readout display13_offline adlp_fb_candidate display13_tc_native
 display13_ddc adlp_load_only small_gt_urb display_backend_dispatch tgl_agdc_port_status
 display_contract_adapter tgl_agdc_aux_observer xe_data_access adls_aux_parent adls_lane_power
@@ -54,7 +54,7 @@ adls_donor adls_clock_native""".split()
 ACCELERATOR_TESTS = """xelp_video_irq adlp_video_route tgl_ccs tgl_completion_cache tgl_cps_color_pipe tgl_ff_dop
 tgl_ff_mode tgl_object_preemption tgl_object_selector tgl_render_flush
 dsi_backing_adapter dsi_backing_native tgl_rpcs_native small_gt_urb
-tgl_tlb_preparser tgl_semaphore_tlb tgl_iosurface_compression tgl_gt2_urb""".split()
+tgl_tlb_preparser tgl_semaphore_tlb tgl_iosurface_compression tgl_gt2_urb tgl_aux_inv""".split()
 
 @dataclass
 class Job:
