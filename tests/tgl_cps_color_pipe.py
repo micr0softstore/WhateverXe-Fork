@@ -51,7 +51,7 @@ int main(int argc,char**argv){
  uint8_t owner[0x1500]={},task[0x300]={},manager[0x100]={},ctx[0x100]={};void *link[3]={manager,nullptr,nullptr};
  put(owner,0x150,task);put(owner,0x1260,manager);put(task,0x10,owner);put(task,0x268,link);put(manager,0x98,manager);expectedTask=task;put(ctx,0x50,owner);
  memset(page,0xA5,sizeof(page));assert(tglCPSPrepare(owner));assert(allocations==1&&released==0);
- const uint32_t payload[]={0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};assert(!memcmp(page,payload,sizeof(payload)));
+ const uint32_t payload[]={0,0x1100000D,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x41004100,0x7018,0x20002000,0x7010,0x40004000,0xE48C,0x02000200,0xE18C,0x80008000,0x05000000};assert(!memcmp(page,payload,sizeof(payload)));
  for(unsigned i=sizeof(payload);i<4096;++i)assert(page[i]==0);
  for(unsigned i=4096;i<8192;++i)assert(page[i]==0xA5);
  assert(*(void**)(owner+0x13f8)==buffer);assert(tglCPSCounts[2]==addr&&tglCPSCounts[3]==(addr|5));
@@ -85,8 +85,22 @@ int main(int argc,char**argv){
  printf("Native safe clone size0x%x: pointer reinstated, all other bytes preserved; reset/unknown callers unchanged\n",imageSize);
 
  for(uint32_t old:{0U,0x800U,0xffffU}){auto word=payload[3],mask=word>>16;assert(((old&~mask)|(word&mask))==(old|0x200));}
- assert((payload[1]&0xff)+2==7 && payload[8]==0x05000000); // 3 LRI pairs + batch end
- for(uint32_t old=0;old<65536;++old){auto word=payload[7],mask=word>>16;assert(((old&~mask)|(word&mask))==(old|0x4000));}
+ // MI_LOAD_REGISTER_IMM length field = 2*pairs-1; 7 pairs, then MI_BATCH_BUFFER_END.
+ assert((payload[1]&0xff)==2*7-1 && (payload[1]>>23)==0x22 && payload[16]==0x05000000);
+ // Independent expectations from Linux i915 intel_gt_regs.h / intel_workarounds.c (v6.12):
+ // masked registers set exactly these bits and leave every other bit as it was.
+ struct Masked {uint32_t reg,bits;} want[]={
+  {0x7304,1u<<9},   // GEN11_COMMON_SLICE_CHICKEN3: GEN12_DISABLE_CPS_AWARE_COLOR_PIPE
+  {0xE4F4,(1u<<14)|(1u<<8)}, // GEN8_ROW_CHICKEN2: DISABLE_EARLY_READ, PUSH_CONST_DEREF_HOLD_DIS
+  {0x7018,1u<<13},  // HIZ_CHICKEN: HZ_DEPTH_TEST_LE_GE_OPT_DISABLE (Wa_1806527549)
+  {0x7010,1u<<14},  // GEN7_COMMON_SLICE_CHICKEN1: RCC RHWO optimization disable (Wa_1508744258)
+  {0xE48C,1u<<9},   // GEN9_ROW_CHICKEN4: GEN12_DISABLE_TDL_PUSH (Wa_14010229206)
+  {0xE18C,1u<<15}}; // GEN10_SAMPLER_MODE: ENABLE_SMALLPL (Wa_1406941453)
+ for(auto w:want){unsigned hits=0;for(unsigned i=2;i<16;i+=2)if(payload[i]==w.reg){++hits;auto word=payload[i+1],mask=word>>16;
+   for(uint32_t old=0;old<65536;++old)assert(((old&~mask)|(word&mask))==(old|w.bits));}
+  assert(hits==1);}
+ {unsigned hits=0;for(unsigned i=2;i<16;i+=2)if(payload[i]==0x6604){++hits;assert(payload[i+1]==((224u<<24)|(4u<<16)));}assert(hits==1);} // FF_MODE2 GS224|TDS128 (whole write)
+ for(unsigned i=2;i<16;i+=2)for(unsigned j=i+2;j<16;j+=2)assert(payload[i]!=payload[j]);
  tglContextCacheEnabled=true;put(owner,0x13f8,nullptr);memset(page,0xA5,sizeof(page));assert(tglCPSPrepare(owner));
  assert(!memcmp(page,payload,sizeof(payload)));const uint32_t indirect[]={0x11000001,0x20D8,0x00400040};
  assert(!memcmp(page+4096,indirect,sizeof(indirect)));for(unsigned i=4108;i<8192;++i)assert(!page[i]);
@@ -101,7 +115,7 @@ int main(int argc,char**argv){
  initOK=false;assert(!tglContextCacheInit(ctx,task,nullptr,0));initOK=true;tglContextCacheEnabled=false;
  assert(tglContextCacheInit(ctx,task,nullptr,0));assert(!memcmp(page,before.data(),sizeof(page)));
  puts("PASS: optional 8KiB allocation keeps native batch, separate indirect page, immutable reuse, constructor failure/non-RCS/no-op paths");
- puts("PASS: native per-context pointer consumer; GGTT prerequisite, 4KiB extent, valid/force bits, reuse and failure release; CPS plus early-read masked bit14, FF timer and 3-pair LRI extent");
+ puts("PASS: native per-context pointer consumer; GGTT prerequisite, 4KiB extent, valid/force bits, reuse and failure release; CPS, early-read, push-const, HiZ LE/GE, RHWO, TDL push and SMALLPL masked bits, FF timer and 7-pair LRI extent");
 }
 """.replace('HELPER',helper)
 with tempfile.TemporaryDirectory(prefix='tgl-cps-context-') as t:
