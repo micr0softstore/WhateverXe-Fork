@@ -12191,9 +12191,9 @@ static __attribute__((noinline)) void tglInstallNoCCS(KernelPatcher &patcher,Ker
 
 // TEMPORARY trial diagnostic: resolve the native forcewake used by debug.wexgt_*.
 static __attribute__((noinline)) void wexGTDiagResolve(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
-	static const uint8_t wakeHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x85,0xD2};
-	if(size>0x28C3A && patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size)==address+0x28C2A &&
-	   !memcmp(reinterpret_cast<void *>(address+0x28C2A),wakeHead,sizeof(wakeHead)))
+	// The entry may already be routed through xelpRegularForceWakeProtected; like
+	// tglInstallHangWakeBalance, qualify the exact symbol address only.
+	if(size>0x28C3A && patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size)==address+0x28C2A)
 		WexGTDiag::wake=address+0x28C2A;
 	patcher.clearError();
 	IORegistryEntry::getRegistryRoot()->setProperty("WexGTDiagWake",WexGTDiag::wake!=0);
