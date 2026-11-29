@@ -9,6 +9,7 @@
 #include "kern_xe_data_access.hpp"
 #include "kern_backlight_profile.hpp"
 #include "kern_metal_counter_fix.hpp"
+#include "kern_metal_wm_fix.hpp"
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -36,53 +37,75 @@ static KernelPatcher::KextInfo backlight { "com.apple.driver.AppleBacklight",bac
 static const char *surfacePath[] { "/System/Library/Extensions/IOSurface.kext/Contents/MacOS/IOSurface" };
 static KernelPatcher::KextInfo surface { "com.apple.iokit.IOSurface",surfacePath,arrsize(surfacePath),{true},{},KernelPatcher::KextInfo::Unloaded };
 void wexResolveAccelFence(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
-// Metal counter-set fix (kern_metal_counter_fix.hpp). The driver bundle lives on
-// the Data volume, so patch each code page right after the kernel accepted its
-// signature, as Lilu's own user patcher does: cs_validate_range (chunked mapping)
-// and cs_validate_page (page-in). Approach from jkbuha/WhateverXe-contrib
-// (63fb09d, 7813024). Opt-out: -wex-no-mtlcounterfix. WEXMetalCounterFixLive:
+// Metal driver page fixes (kern_metal_counter_fix.hpp, kern_metal_wm_fix.hpp).
+// The driver bundle lives on the Data volume, so patch each code page right after
+// the kernel accepted its signature, as Lilu's own user patcher does:
+// cs_validate_range (chunked mapping) and cs_validate_page (page-in). Approach
+// from jkbuha/WhateverXe-contrib (63fb09d, 7813024). Each fix matches its own
+// exact page pattern and has its own opt-out: -wex-no-mtlcounterfix and
+// -wex-no-mtlwmfix. WEXMetalCounterFixLive / WEXMetalWMFixLive:
 // {version, pages patched via range, via page}.
 namespace {
 mach_vm_address_t metalCounterRangeOriginal {},metalCounterPageOriginal {};
-uint32_t metalCounterPatched[2] {};
-bool metalCounterPatchPage(const uint8_t *page) {
-	if (!MetalCounterFix::matches(page)) return false;
-	if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)!=KERN_SUCCESS) return false;
-	const bool ok=MetalCounterFix::apply(const_cast<uint8_t *>(page));
+bool metalCounterEnabled {},metalWMEnabled {};
+uint32_t metalCounterPatched[2] {},metalWMPatched[2] {};
+// Returns bit0 when the counter fix and bit1 when the WM fix was applied.
+unsigned metalPatchPage(const uint8_t *page) {
+	const bool counter=metalCounterEnabled && MetalCounterFix::matches(page);
+	const bool wm=metalWMEnabled && MetalWMFix::matches(page);
+	if (!counter && !wm) return 0;
+	if (MachInfo::setKernelWriting(true,KernelPatcher::kernelWriteLock)!=KERN_SUCCESS) return 0;
+	unsigned applied=0;
+	if (counter && MetalCounterFix::apply(const_cast<uint8_t *>(page))) applied|=1;
+	if (wm && MetalWMFix::apply(const_cast<uint8_t *>(page))) applied|=2;
 	MachInfo::setKernelWriting(false,KernelPatcher::kernelWriteLock);
-	return ok;
+	return applied;
+}
+void metalCount(unsigned applied,unsigned via) {
+	if (applied&1) __atomic_fetch_add(&metalCounterPatched[via],1,__ATOMIC_RELAXED);
+	if (applied&2) __atomic_fetch_add(&metalWMPatched[via],1,__ATOMIC_RELAXED);
 }
 boolean_t metalCounterValidateRange(void *blobs,memory_object_t pager,memory_object_offset_t offset,const void *data,
 	memory_object_size_t size,unsigned *tainted) {
 	const boolean_t ok=FunctionCast(metalCounterValidateRange,metalCounterRangeOriginal)(blobs,pager,offset,data,size,tainted);
 	if (!ok || !data) return ok;
 	for (memory_object_size_t at=0;at+PAGE_SIZE<=size;at+=PAGE_SIZE)
-		if (metalCounterPatchPage(static_cast<const uint8_t *>(data)+at)) __atomic_fetch_add(&metalCounterPatched[0],1,__ATOMIC_RELAXED);
+		metalCount(metalPatchPage(static_cast<const uint8_t *>(data)+at),0);
 	return ok;
 }
 void metalCounterValidatePage(void *vnode,memory_object_t pager,memory_object_offset_t offset,const void *data,
 	int *validated,int *tainted,int *nx) {
 	FunctionCast(metalCounterValidatePage,metalCounterPageOriginal)(vnode,pager,offset,data,validated,tainted,nx);
-	if (data && validated && *validated && metalCounterPatchPage(static_cast<const uint8_t *>(data)))
-		__atomic_fetch_add(&metalCounterPatched[1],1,__ATOMIC_RELAXED);
+	if (data && validated && *validated) metalCount(metalPatchPage(static_cast<const uint8_t *>(data)),1);
 }
-bool metalCounterSerialize(void *,void *,OSSerialize *serializer) {
-	const uint32_t out[3] {1,__atomic_load_n(&metalCounterPatched[0],__ATOMIC_RELAXED),__atomic_load_n(&metalCounterPatched[1],__ATOMIC_RELAXED)};
+bool metalSerialize(OSSerialize *serializer,const uint32_t *patched) {
+	const uint32_t out[3] {1,__atomic_load_n(&patched[0],__ATOMIC_RELAXED),__atomic_load_n(&patched[1],__ATOMIC_RELAXED)};
 	auto data=OSData::withBytes(out,sizeof(out));if (!data) return false;
 	const bool ok=data->serialize(serializer);data->release();return ok;
 }
-void installMetalCounterFix(KernelPatcher &patcher) {
+bool metalCounterSerialize(void *,void *,OSSerialize *serializer) {return metalSerialize(serializer,metalCounterPatched);}
+bool metalWMSerialize(void *,void *,OSSerialize *serializer) {return metalSerialize(serializer,metalWMPatched);}
+void installMetalDriverFixes(KernelPatcher &patcher) {
 	auto root=IORegistryEntry::getRegistryRoot();
-	if (checkKernelArgument("-wex-no-mtlcounterfix")) {root->setProperty("WEXMetalCounterFixReady",false);return;}
-	KernelPatcher::RouteRequest range {"_cs_validate_range",metalCounterValidateRange,metalCounterRangeOriginal};
-	const bool rangeOK=patcher.routeMultipleLong(KernelPatcher::KernelID,&range,1);
-	patcher.clearError();
-	KernelPatcher::RouteRequest page {"_cs_validate_page",metalCounterValidatePage,metalCounterPageOriginal};
-	const bool pageOK=patcher.routeMultipleLong(KernelPatcher::KernelID,&page,1);
-	patcher.clearError();
-	root->setProperty("WEXMetalCounterFixReady",rangeOK || pageOK);
-	if ((rangeOK || pageOK)) if (auto live=OSSerializer::forTarget(nullptr,metalCounterSerialize)) {
+	metalCounterEnabled=!checkKernelArgument("-wex-no-mtlcounterfix");
+	metalWMEnabled=!checkKernelArgument("-wex-no-mtlwmfix");
+	bool routed=false;
+	if (metalCounterEnabled || metalWMEnabled) {
+		KernelPatcher::RouteRequest range {"_cs_validate_range",metalCounterValidateRange,metalCounterRangeOriginal};
+		const bool rangeOK=patcher.routeMultipleLong(KernelPatcher::KernelID,&range,1);
+		patcher.clearError();
+		KernelPatcher::RouteRequest page {"_cs_validate_page",metalCounterValidatePage,metalCounterPageOriginal};
+		const bool pageOK=patcher.routeMultipleLong(KernelPatcher::KernelID,&page,1);
+		patcher.clearError();
+		routed=rangeOK || pageOK;
+	}
+	root->setProperty("WEXMetalCounterFixReady",routed && metalCounterEnabled);
+	root->setProperty("WEXMetalWMFixReady",routed && metalWMEnabled);
+	if (routed && metalCounterEnabled) if (auto live=OSSerializer::forTarget(nullptr,metalCounterSerialize)) {
 		root->setProperty("WEXMetalCounterFixLive",live);live->release();
+	}
+	if (routed && metalWMEnabled) if (auto live=OSSerializer::forTarget(nullptr,metalWMSerialize)) {
+		root->setProperty("WEXMetalWMFixLive",live);live->release();
 	}
 }
 }
@@ -117,7 +140,7 @@ void XeHost::processKernel(KernelPatcher &patcher) {
  // The host must dispatch framebuffer patches and accelerator rejection
  // hooks even when the selected profile deliberately has no Render backend.
  active=profile.displayAdmitted();
- if(active)installMetalCounterFix(patcher);
+ if(active)installMetalDriverFixes(patcher);
 
  const auto display=XELP::displayAdapter(profile.family);
  systemWakeRecovery=active && (display==XELP::DisplayAdapter::ADLP || display==XELP::DisplayAdapter::ADLN);

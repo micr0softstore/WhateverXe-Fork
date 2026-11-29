@@ -126,6 +126,7 @@
   ],
   "-wex-noccs": [],
   "-wex-no-mtlcounterfix": [],
+  "-wex-no-mtlwmfix": [],
   "-wex-no-panel-reprobe": [],
   "-wex-hdmi-deepcolor": [],
   "-wex-tgl-no-hangwake": [],

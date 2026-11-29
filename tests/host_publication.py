@@ -88,7 +88,7 @@ struct Graphics:KernelPatcher::KextInfo {Graphics(size_t i=4){loadIndex=i;id="co
 KernelPatcher::KextInfo surface{"com.apple.iokit.IOSurface",6},backlight{"com.apple.driver.AppleBacklight",5},accelFamily{"com.apple.iokit.IOAcceleratorFamily2",7},kextAppleIntelTGLCompat{"org.b00t0x.AppleIntelTGLCompat",3};
 KernelPatcher::KextInfo kextIntelTGL{"com.apple.driver.AppleIntelTGLGraphics",2},kextIntelTGLFb{"com.apple.driver.AppleIntelTGLGraphicsFramebuffer",1};
 void wexResolveAccelFence(KernelPatcher&,size_t,mach_vm_address_t,size_t){}
-static void installMetalCounterFix(KernelPatcher&){}
+static void installMetalDriverFixes(KernelPatcher&){}
 using IOSimpleLock=int;int scopeLock=0;uintptr_t fakeThread=1;
 IOSimpleLock *IOSimpleLockAlloc(){return &scopeLock;}
 int IOSimpleLockLockDisableInterrupt(IOSimpleLock*){return 0;}
