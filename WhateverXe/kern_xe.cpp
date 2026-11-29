@@ -107,6 +107,7 @@
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
+#include "kern_wex_gt_diag.hpp" // TEMPORARY trial diagnostic
 #include <IOKit/IOEventSource.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -544,6 +545,7 @@ static bool tglCPSPrepare(void *owner) {
  const uint32_t batch[] {0,0x11000005,0x7304,0x02000200,0x6604,0xE0040000,0xE4F4,0x40004000,0x05000000};
  bzero(cpu,extent);memcpy(cpu,batch,sizeof(batch));
  if(tglContextCacheEnabled)TGLContextCache::batch(cpu);
+ if(!tglContextCacheEnabled)WexGTDiag::ctxCPU=cpu; // TEMPORARY trial diagnostic
  // Publish CPU writes before first GPU use, independent of LLC policy.
  for(unsigned i=0;i<extent;i+=64)asm volatile("clflush (%0)"::"r"(cpu+i):"memory");
  asm volatile("mfence":::"memory");
@@ -12187,6 +12189,15 @@ static __attribute__((noinline)) void tglInstallNoCCS(KernelPatcher &patcher,Ker
 	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoCCS",rec,sizeof(rec));
 }
 
+// TEMPORARY trial diagnostic: resolve the native forcewake used by debug.wexgt_*.
+static __attribute__((noinline)) void wexGTDiagResolve(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+	static const uint8_t wakeHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x85,0xD2};
+	if(size>0x28C3A && patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size)==address+0x28C2A &&
+	   !memcmp(reinterpret_cast<void *>(address+0x28C2A),wakeHead,sizeof(wakeHead)))
+		WexGTDiag::wake=address+0x28C2A;
+	patcher.clearError();
+	IORegistryEntry::getRegistryRoot()->setProperty("WexGTDiagWake",WexGTDiag::wake!=0);
+}
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  tglInstallNoCCS(patcher,currentGraphics,address,size);
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
@@ -12888,6 +12899,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			const bool tglConstInvalidateKept=xeProfile.family!=XELP::Family::TigerLake;
 			if(tglConstInvalidateKept)flushApplied[3][6]|=8;
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassConstInvalidateKept",tglConstInvalidateKept);
+			wexGTDiagResolve(patcher,index,address,size); // TEMPORARY trial diagnostic
 			for (size_t n=0;flushOK && n<arrsize(flushSites);++n) {
 				auto site=reinterpret_cast<uint8_t *>(address+flushSites[n]);
 				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],flushApplied[n],sizeof(flushFind[n]),1};
@@ -16018,6 +16030,7 @@ bool XE::wrapTGLAcceleratorEngine(IOService *that) {
 	tglObserveAccelerator(that, 6, false, 0, 0);
 	const bool result = FunctionCast(wrapTGLAcceleratorEngine, callbackXE->orgTGLAcceleratorEngine)(that);
 	tglObserveAccelerator(that, 6, true, result, 0);
+	if (result) WexGTDiag::attach(that); // TEMPORARY trial diagnostic
 	tglFBIRQEnd(irq,result);
 	if (tglHost.owner==that) tglHostPublish();
 	return result;
