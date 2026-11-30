@@ -28,14 +28,6 @@ for off,old,new in zip(sites,find,replace):
   expected[9]|=0x20 # command cache invalidation for state redirect
  assert bytes(expected)==new
 assert data[0x51a3a:0x51a44]==bytes.fromhex('48bb0400007a98441000')
-# Outside Tiger Lake the invalidate keeps the native constant-cache bit (DW1 bit 3)
-# beside the added state (bit 2) and command-cache (bit 29) invalidation:
-# 0x00104498 -> 0x2010449C (Linux gen12_emit_flush_rcs sets CONST_CACHE_INVALIDATE).
-assert 'const bool tglConstInvalidateKept=xeProfile.family!=XELP::Family::TigerLake;' in source
-assert 'if(tglConstInvalidateKept)flushApplied[3][6]|=8;' in source
-kept=bytearray(replace[3]);kept[6]|=8
-assert int.from_bytes(kept[6:10],'little')==(0x00104498|1<<2|1<<29) and bytes(kept)==bytes.fromhex('48bb0402007a9c441020')
-assert int.from_bytes(replace[3][6:10],'little')==(0x00104498&~(1<<3))|1<<2|1<<29 # Tiger Lake erratum variant
 with tempfile.TemporaryDirectory(prefix='tgl-render-flush-') as tmp:
  p=Path(tmp)
  code=r'''

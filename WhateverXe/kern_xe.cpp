@@ -12877,21 +12877,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			for (size_t n=0;flushOK && n<arrsize(flushSites);++n)
 				flushOK=!memcmp(reinterpret_cast<void *>(address+flushSites[n]),flushFind[n],sizeof(flushFind[n]));
 			patcher.clearError();
-			// The Vol14 erratum above is listed for TGL UP3/UP4/H35. Other Gen12
-			// parts keep the native constant-cache invalidation alongside the added
-			// state/command invalidation, as Linux gen12_emit_flush_rcs invalidates
-			// the constant cache on every request for TGL and ADL-P alike.
-			// Trial: Minecraft (Vulkan) on ADL-P rendered nondeterministic geometry.
-			uint8_t flushApplied[arrsize(flushSites)][10];
-			memcpy(flushApplied,flushReplace,sizeof(flushApplied));
-			const bool tglConstInvalidateKept=xeProfile.family!=XELP::Family::TigerLake;
-			if(tglConstInvalidateKept)flushApplied[3][6]|=8;
-			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassConstInvalidateKept",tglConstInvalidateKept);
 			for (size_t n=0;flushOK && n<arrsize(flushSites);++n) {
 				auto site=reinterpret_cast<uint8_t *>(address+flushSites[n]);
-				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],flushApplied[n],sizeof(flushFind[n]),1};
+				KernelPatcher::LookupPatch patch {currentGraphics,flushFind[n],flushReplace[n],sizeof(flushFind[n]),1};
 				patcher.applyLookupPatch(&patch,site,sizeof(flushFind[n])+1);
-				flushOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,flushApplied[n],sizeof(flushApplied[n]));
+				flushOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,flushReplace[n],sizeof(flushReplace[n]));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRCSCompletionFlushReady",flushOK);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRenderPassFlushReady",flushOK);
