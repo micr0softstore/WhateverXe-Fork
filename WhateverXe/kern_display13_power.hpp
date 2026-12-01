@@ -293,6 +293,28 @@ template<class IO> Result suspend(IO &io,State &s) {
     }
     s.suspended=true;r.status=Status::Complete;r.domain=Count;return r;
 }
+// Explicit system-suspend handoff, opt-in by the caller (-wex-s0-display-pwoff).
+// Deep Idle keeps platform power, so borrowed firmware/predecessor requests
+// would hold PW1/PW2/pipe wells through sleep (observed PWR_WELL_CTL2 0xFC0F,
+// package limited to PC2). Adopt each borrowed request that is still set, so
+// suspend() clears it as an S3 power collapse would; restore() then requests
+// the held scopes anew as ours, as after S3 (Linux i915 also drops every
+// display request in intel_display_power_suspend_late). No register writes.
+// A borrowed request that is already gone is not adopted. Returns the mask.
+template<class IO> uint32_t adoptForSuspend(IO &io,State &s) {
+    if(!s.ready || s.faulted || s.suspended)return 0;
+    uint32_t driver,ddi,aux;
+    if(!valid(io,Driver,driver) || !valid(io,DDI,ddi) || !valid(io,AUX,aux))return 0;
+    uint32_t adopted=0;
+    for(unsigned d=0;d<Count;++d) {
+        if(!(s.borrowed&(1U<<d)))continue;
+        const auto value=control(d)==DDI ? ddi : control(d)==AUX ? aux : driver;
+        if(value&request(d))adopted|=1U<<d;
+    }
+    s.owned|=adopted;s.borrowed&=~adopted;
+    return adopted;
+}
+
 // Restore the current held scopes, in dependency order, without duplicate
 // gets. A request lost during power collapse is acquired anew and becomes
 // ours; a surviving borrowed request is never adopted merely by this call.

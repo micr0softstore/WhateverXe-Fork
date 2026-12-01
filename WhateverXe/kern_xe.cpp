@@ -10894,7 +10894,7 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 	// override(true) is only reached by the donor's simulator backend; our
 	// physical object has simulator=0. Do not force unrelated DDI/AUX domains.
 	if(!enable)stopDisplay13Engine(power,true);
-	uint64_t record[32] {},suspendIRQ[24] {};Display13Power::Result result;
+	uint64_t record[32] {},suspendIRQ[24] {},suspendAdopt[8] {};Display13Power::Result result;
 	IOWorkLoop *acquiredGate=nullptr;IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && !enable && c.bridge.begun && !c.bridge.state.faulted &&
 		!c.engineEnabled && c.clockStopped && !c.dbuf.owned && !Display13WM::busyPipes(c.pipe)) {
@@ -10933,7 +10933,18 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 				IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
 			}
 			suspendIRQ[17]=quiet;suspendIRQ[18]=c.bridge.auxBusy();
-			if(quiet) {Display13FBPowerIO io {c.map};result=c.bridge.suspend(io);}
+			if(quiet) {
+				Display13FBPowerIO io {c.map};
+				// -wex-s0-display-pwoff: explicit system-suspend handoff of borrowed
+				// requests (Display13Power::adoptForSuspend). Wake uses the existing
+				// power-loss restore. Evidence: requested, adopted, driver before/after.
+				const bool pwoff=checkKernelArgument("-wex-s0-display-pwoff");
+				suspendAdopt[0]=1;suspendAdopt[1]=pwoff;suspendAdopt[2]=io.read(Display13Power::Driver);
+				if(pwoff)suspendAdopt[3]=Display13Power::adoptForSuspend(io,c.bridge.state);
+				result=c.bridge.suspend(io);
+				suspendAdopt[4]=io.read(Display13Power::Driver);suspendAdopt[5]=static_cast<uint32_t>(result.status);
+				suspendAdopt[6]=c.bridge.state.owned;suspendAdopt[7]=c.bridge.state.borrowed;
+			}
 			if(quiet || scope.held) {
 				const auto done=IOSimpleLockLockDisableInterrupt(irq.lock);
 				suspendIRQ[19]=scope.parked;
@@ -10951,6 +10962,7 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 	display13FBPowerRecord(record,8,enable,result);IOLockUnlock(c.lock);
 	if(acquiredGate)reinterpret_cast<void (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopOpen)(acquiredGate);
 	if(suspendIRQ[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBSuspendIRQ",suspendIRQ,sizeof(suspendIRQ));
+	if(suspendAdopt[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBSuspendAdopt",suspendAdopt,sizeof(suspendAdopt));
 	adlnPublishPowerRecord("N97FBPowerOverride",record);
 }
 

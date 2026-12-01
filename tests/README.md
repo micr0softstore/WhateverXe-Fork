@@ -36,6 +36,15 @@ Expectations come from i915 `intel_step.c` and the donor's comparison, not the
 implementation. The installer's exact donor byte guard, the route itself and
 the resulting live mask (`WEXDonorWARevision`) are not executed here.
 
+`display13_power` also covers the opt-in system-suspend handoff
+(`-wex-s0-display-pwoff`, `Display13Power::adoptForSuspend`). From the measured
+ADL-P Deep Idle readout (driver 0xFC0F, DDI/AUX A, all borrowed), adoption takes
+only still-set borrowed requests, writes nothing itself, lets suspend clear them,
+and restore requests held scopes anew as owned while unheld wells stay off.
+Not ready, faulted, suspended or unreadable input adopts nothing; without the
+handoff suspend keeps today's borrowed-request behavior. The kernel caller,
+native call order and hardware power-down are not executed here.
+
 `tgl_reset_poll_native` executes the production installer, naked bridge and
 bounded full-width GDRST helper inside the fixed TGL reset body. It preserves
 native scratch writes, forcewake release and context-replay/false exits, checks

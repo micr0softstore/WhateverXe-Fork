@@ -156,5 +156,6 @@
   "-wex-display13-offline": [],
   "-wex-dsi-hdmi-test": [],
   "-wex-dsi-power-test": [],
-  "-wex-s0-csb-resync": []
+  "-wex-s0-csb-resync": [],
+  "-wex-s0-display-pwoff": []
 }

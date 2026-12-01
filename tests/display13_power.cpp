@@ -268,5 +268,38 @@ int main() {
      State s;Lease a;assert(initialize(io,s,All));auto r=acquire(io,s,a,BootHDMIA);
      assert(r.status==Status::StateTimeout && r.domain==unsigned(Domain::DDIA) && io.time==1000);
      assert(!a.owner && !r.rollbackFailed && s.faulted && io.regs[DDI]==0xc);empty(s);}
+    // Explicit system-suspend handoff (-wex-s0-display-pwoff). Measured ADL-P
+    // Deep Idle readout: driver 0xFC0F (PW1, PW2, PW_A/B/C) plus DDI/AUX A,
+    // all borrowed, owned 0. Without adoption suspend leaves every request set.
+    { IO io; io.regs[0x45404]=0xFC0F; io.regs[0x45454]=3; io.regs[0x45444]=3;
+      State s; Lease l; assert(initialize(io,s,All) && s.borrowed==0x19F && !s.owned);
+      assert(ok(acquire(io,s,l,BootHDMIA)) && io.writes.empty());
+      assert(ok(suspend(io,s)) && io.writes.empty() && io.regs[0x45404]==0xFC0F); }
+    { IO io; io.regs[0x45404]=0xFC0F; io.regs[0x45454]=3; io.regs[0x45444]=3;
+      State s; Lease l; assert(initialize(io,s,All) && s.borrowed==0x19F);
+      assert(ok(acquire(io,s,l,BootHDMIA)) && io.writes.empty());
+      const auto before=io.writes.size();
+      assert(adoptForSuspend(io,s)==0x19F && s.owned==0x19F && !s.borrowed && io.writes.size()==before);
+      assert(ok(suspend(io,s)) && s.suspended);
+      // Every driver, DDI A and AUX A request is gone: wells may power down.
+      assert(!(io.regs[0x45404]&0xAAAA) && !(io.regs[0x45454]&2) && !(io.regs[0x45444]&2));
+      // Wake: held scopes (PW1, PW_A, DDI A) are requested anew as ours;
+      // unheld PW2/PW_B/PW_C/AUX A stay off until a client acquires them.
+      assert(ok(restore(io,s)) && !s.suspended && !s.faulted);
+      assert((io.regs[0x45404]&0xAAAA)==0x802 && (io.regs[0x45454]&2) && !(io.regs[0x45444]&2));
+      assert(s.refs[0]==1 && s.refs[2]==1 && s.refs[7]==1 && !s.borrowed);
+      assert(ok(release(io,s,l)) && !(io.regs[0x45404]&0xAAAA)); empty(s); }
+    // A borrowed request that disappeared before suspend is not adopted and
+    // cannot turn suspend into a RequestLost fault.
+    { IO io; io.regs[0x45404]=0xFC0F; State s; assert(initialize(io,s) && s.borrowed==0x1F);
+      io.regs[0x45404]&=~0x800U; // PW_A request (index 5, bit 11) withdrawn by its owner
+      assert(adoptForSuspend(io,s)==0x1B && s.borrowed==0x04 && s.owned==0x1B);
+      assert(ok(suspend(io,s)) && !s.faulted && !(io.regs[0x45404]&0x2AA)); }
+    // No adoption before initialize, after a fault, while suspended, or when a
+    // register is unreadable; nothing is written by adoption itself.
+    { IO io; io.regs[0x45404]=0xFC0F; State s; assert(!adoptForSuspend(io,s) && io.writes.empty());
+      assert(initialize(io,s)); s.faulted=true; assert(!adoptForSuspend(io,s) && s.borrowed==0x1F && !s.owned);
+      s.faulted=false; s.suspended=true; assert(!adoptForSuspend(io,s) && s.borrowed==0x1F);
+      s.suspended=false; io.allones=0x45454; assert(!adoptForSuspend(io,s) && s.borrowed==0x1F && io.writes.empty()); }
     puts("PASS Display13 power requests: leases, suspend/restore without count duplication, borrowed requests, bounded faults. Synthetic IO only.");
 }
