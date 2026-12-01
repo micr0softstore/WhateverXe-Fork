@@ -45,6 +45,7 @@
 #include "kern_tgl_gmbus.hpp"
 #include "kern_alderlake_n_gpu.hpp"
 #include "kern_display13_fb_memory.hpp"
+#include "kern_tgl_wa_revision.hpp"
 #include "kern_display13_handoff.hpp"
 #include "kern_display13_fb_gtt.hpp"
 #include "kern_display13_fb_sysmem.hpp"
@@ -765,6 +766,49 @@ void tglSemaphoreCommand(void *ring,const void *descriptor) {
  FunctionCast(tglSemaphoreCommand,tglOrigSemaphoreCommand)(ring,descriptor);
  if (engine<6 && late && !(*pending&mask) && !r[0x6d])
   __atomic_fetch_add(&tglSemaphoreCounters[engine][2],1,__ATOMIC_RELAXED);
+}
+// Donor hardware workaround table revision (kern_tgl_wa_revision.hpp).
+// InitTglLpHwWaTable(_WA_TABLE*,_SKU_FEATURE_TABLE*,u32,u16 revision,u16)
+// writes the 56-bit mask at _WA_TABLE+0xB8. -wex-nowarev keeps the native value.
+// WEXDonorWARevision: physical revision, donor revision, presented revision,
+// decision (0 native, 1 mapped), resulting mask low/high, calls.
+static uintptr_t tglWARevisionOriginal {};
+static const XELP::Profile *tglWARevisionProfile {};
+static bool tglWARevisionDisabled {};
+static uint32_t tglWARevisionState[7] {0xFFFFFFFF,0xFFFFFFFF,0xFFFFFFFF,0,0,0,0};
+static void tglWARevisionInit(void *table,void *sku,uint32_t value,uint16_t revision,uint16_t other) {
+ // Read at call time: identification completes before accelerator start.
+ const XELP::Profile none {};
+ const auto &profile=tglWARevisionProfile?*tglWARevisionProfile:none;
+ const auto result=TGLWARevision::select(profile,revision,tglWARevisionDisabled);
+ FunctionCast(tglWARevisionInit,tglWARevisionOriginal)(table,sku,value,result.revision,other);
+ const auto mask=static_cast<const uint8_t *>(table)+0xB8;
+ uint64_t bits {};memcpy(&bits,mask,7);
+ tglWARevisionState[0]=profile.revision;tglWARevisionState[1]=revision;
+ tglWARevisionState[2]=result.revision;tglWARevisionState[3]=static_cast<uint32_t>(result.decision);
+ tglWARevisionState[4]=static_cast<uint32_t>(bits);tglWARevisionState[5]=static_cast<uint32_t>(bits>>32);
+ __atomic_fetch_add(&tglWARevisionState[6],1,__ATOMIC_RELAXED);
+}
+static bool tglWARevisionSerialize(void *,void *,OSSerialize *serializer) {
+ auto data=OSData::withBytes(tglWARevisionState,sizeof(tglWARevisionState));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static __attribute__((noinline)) void installTGLWARevision(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,const XELP::Profile *profile) {
+ // cmpw $4,%cx; movabs production mask; movabs reduced mask (C004FC1A).
+ static const uint8_t decision[] {0x66,0x83,0xF9,0x04,0x49,0xBB,0x00,0xEC,0xDF,0xAD,0xDF,0xFD,0x01,0x00,
+  0x48,0xB9,0x00,0xEC,0x5F,0x8C,0x1F,0x00,0x00,0x00};
+ const char *symbol="__Z18InitTglLpHwWaTableP9_WA_TABLEP18_SKU_FEATURE_TABLEjtt";
+ tglWARevisionProfile=profile;tglWARevisionDisabled=checkKernelArgument("-wex-nowarev");
+ bool ok=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size)==address+0x7B6B6 &&
+  !memcmp(reinterpret_cast<void *>(address+0x7B712),decision,sizeof(decision));
+ patcher.clearError();
+ if(ok) {
+  KernelPatcher::RouteRequest route {symbol,tglWARevisionInit,tglWARevisionOriginal};
+  ok=patcher.routeMultiple(index,&route,1,address,size);
+  patcher.clearError();
+ }
+ auto root=IORegistryEntry::getRegistryRoot();root->setProperty("WEXDonorWARevisionReady",ok);
+ if(ok)if(auto live=OSSerializer::forTarget(nullptr,tglWARevisionSerialize)) {root->setProperty("WEXDonorWARevision",live);live->release();}
 }
 bool tglSemaphoreSerialize(void *,void *,OSSerialize *serializer) {
  uint32_t out[19] {1};
@@ -13101,6 +13145,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             }
             patcher.clearError();
             IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBReady",semaphoreTLBOK);
+            installTGLWARevision(patcher,index,address,size,&xeProfile);
             if(auto live=OSSerializer::forTarget(nullptr,tglSemaphoreSerialize)) {
              IORegistryEntry::getRegistryRoot()->setProperty("TGLSemaphoreTLBLive",live);live->release();
             }

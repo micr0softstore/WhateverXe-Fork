@@ -26,6 +26,16 @@ This CPU check does not execute the donor's callback bodies, Lilu installation,
 IOAccel locking, GPU execution or stamp retirement. The exact donor guards and
 an observed live recovery are required at those boundaries.
 
+`tgl_wa_revision` checks the revision presented to the TGL donor's
+`InitTglLpHwWaTable`. The donor selects its production TGL workaround mask only
+for revision < 4; production ADL-P (C0 0x08, D0 0x0C and later) maps to the TGL
+production revision because Linux applies the same Gen12 lists to both.
+Pre-production ADL-P, other families, a donor value different from the
+physical revision, invalid identities and `-wex-nowarev` stay native.
+Expectations come from i915 `intel_step.c` and the donor's comparison, not the
+implementation. The installer's exact donor byte guard, the route itself and
+the resulting live mask (`WEXDonorWARevision`) are not executed here.
+
 `tgl_reset_poll_native` executes the production installer, naked bridge and
 bounded full-width GDRST helper inside the fixed TGL reset body. It preserves
 native scratch writes, forcewake release and context-replay/false exits, checks
